@@ -1159,8 +1159,8 @@ function Invoke-BoundedInstallerProcess {
     }
     if ($env:ND_TEST_INSTALLER_PARTIAL) {
         $partialDirectory = Join-Path $env:LOCALAPPDATA 'Programs\NanoDictate'
-        New-Item -ItemType Directory -Force -Path $partialDirectory | Out-Null
-        Set-Content -LiteralPath (Join-Path $partialDirectory 'partial-install.tmp') -Value 'partial' -Encoding utf8
+        New-Item -ItemType Directory -Force -Path $partialDirectory -ErrorAction Stop | Out-Null
+        Set-Content -LiteralPath (Join-Path $partialDirectory 'partial-install.tmp') -Value 'partial' -Encoding utf8 -ErrorAction Stop
         if ($env:ND_TEST_INSTALLER_PARTIAL_MARKER) {
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $env:ND_TEST_INSTALLER_PARTIAL_MARKER) | Out-Null
             Set-Content -LiteralPath $env:ND_TEST_INSTALLER_PARTIAL_MARKER -Value 'payload-created' -Encoding utf8
