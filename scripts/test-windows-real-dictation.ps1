@@ -836,6 +836,47 @@ Assert-True 'startup entry lookup treats a missing key as a confirmed absence' `
     (-not $missingStartupEntry.EntryExists -and -not $missingStartupEntry.Error) `
     'a missing startup key must not be reported as a read failure'
 
+if (Test-RealDictationPlatform) {
+    # Exercise the real helper against the real registry so a value read
+    # failure cannot be mistaken for a confirmed absence.
+    $startupTestKey = 'HKCU:\Software\NanoDictateQualificationTest-' + [guid]::NewGuid().ToString('N')
+    New-Item -Path $startupTestKey -Force | Out-Null
+    try {
+        $absentValueEntry = Get-RealDictationStartupEntry -KeyPath $startupTestKey -ValueName 'NanoDictate'
+        Assert-True 'startup entry lookup treats a missing value as a confirmed absence' `
+            ($absentValueEntry.KeyExists -and -not $absentValueEntry.EntryExists -and -not $absentValueEntry.Error) `
+            'a missing startup value must not be reported as a read failure'
+
+        $expectedStartupCommand = 'C:\scoop\apps\nanodictate\current\NanoDictate.App.exe'
+        New-ItemProperty -Path $startupTestKey -Name 'NanoDictate' `
+            -Value $expectedStartupCommand -PropertyType String -Force | Out-Null
+        $existingValueEntry = Get-RealDictationStartupEntry -KeyPath $startupTestKey -ValueName 'NanoDictate'
+        Assert-True 'startup entry lookup reports an existing value and its command' `
+            ($existingValueEntry.EntryExists -and -not $existingValueEntry.Error -and
+                $existingValueEntry.Command -eq $expectedStartupCommand) `
+            'an existing startup value must be reported with its command'
+
+        $startupTestAcl = Get-Acl -Path $startupTestKey
+        $startupDenyRule = [System.Security.AccessControl.RegistryAccessRule]::new(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [System.Security.AccessControl.RegistryRights]::QueryValues,
+            [System.Security.AccessControl.AccessControlType]::Deny)
+        $startupTestAcl.AddAccessRule($startupDenyRule)
+        Set-Acl -Path $startupTestKey -AclObject $startupTestAcl
+        try {
+            $unreadableValueEntry = Get-RealDictationStartupEntry -KeyPath $startupTestKey -ValueName 'NanoDictate'
+            Assert-True 'startup entry lookup reports a registry read failure instead of an absence' `
+                ([bool]$unreadableValueEntry.Error -and -not $unreadableValueEntry.EntryExists) `
+                'a registry read failure must not be reported as a confirmed absence'
+        } finally {
+            $startupTestAcl.RemoveAccessRuleSpecific($startupDenyRule)
+            Set-Acl -Path $startupTestKey -AclObject $startupTestAcl
+        }
+    } finally {
+        Remove-Item -LiteralPath $startupTestKey -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $configRestoreRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('nd-config-restore-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $configRestoreRoot | Out-Null
 try {
@@ -1625,6 +1666,8 @@ Assert-Contains 'module requires a usable render id for a reachable route' `
     $module '$pairedRenderUsable'
 Assert-Contains 'module distinguishes an unreadable startup entry from an absent one' `
     $module 'Get-RealDictationStartupEntry'
+Assert-Contains 'module confirms startup absence from enumerated value names' `
+    $module '$key.GetValueNames()'
 
 $interop = Read-Text 'scripts/windows-real-dictation-interop.cs'
 Assert-Contains 'interop injects real keyboard input' $interop 'SendInput(1, new[] { input }'

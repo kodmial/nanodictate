@@ -828,16 +828,31 @@ function Get-RealDictationStartupEntry {
         return $entry
     }
     $entry.KeyExists = $true
+    # RegistryKey.GetValue returns its default value (null) for query errors
+    # other than ERROR_MORE_DATA, so a null result cannot prove the value is
+    # absent. Enumerating the value names either succeeds or throws, which
+    # distinguishes a confirmed missing value from an unreadable entry.
+    try {
+        $valueNames = @($key.GetValueNames())
+    } catch {
+        $entry.Error = $_.Exception.Message
+        return $entry
+    }
+    if ($valueNames -notcontains $ValueName) {
+        return $entry
+    }
     try {
         $command = $key.GetValue($ValueName)
     } catch {
         $entry.Error = $_.Exception.Message
         return $entry
     }
-    if ($null -ne $command) {
-        $entry.EntryExists = $true
-        $entry.Command = [string]$command
+    if ($null -eq $command) {
+        $entry.Error = "The registry lists '$ValueName' but returned no value data."
+        return $entry
     }
+    $entry.EntryExists = $true
+    $entry.Command = [string]$command
     return $entry
 }
 
