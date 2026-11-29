@@ -672,6 +672,8 @@ Assert-Match 'a separate non-required check runs on pull requests' `
     $contractWorkflow '(?m)^  pull_request:'
 Assert-Contains 'the separate check runs the qualification contract tests' `
     $contractWorkflow 'pwsh -NoProfile -File scripts/test-windows-real-dictation.ps1'
+Assert-Contains 'the separate check runs the Windows-only registry helper tests' `
+    $contractWorkflow 'runs-on: windows-latest'
 
 $harness = Read-Text 'windows/package/test-real-dictation.ps1'
 Assert-Contains 'harness installs the actual installer' $harness 'Invoke-BoundedInstallerProcess'
