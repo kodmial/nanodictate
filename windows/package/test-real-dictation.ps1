@@ -716,7 +716,7 @@ try {
     }
 
     $hudBaseline = @(Get-RealDictationHudBaseline -ProcessIds $agentProcessIds)
-    Add-Segment -Name 'HUD hidden before activation' -Observed ($hudBaseline.Count -eq 0) -Detail (
+    Add-Segment -Name 'HUD hidden before activation' -Observed ($hudBaseline.Count -eq 0) -Detail $(
         if ($hudBaseline.Count -eq 0) {
             'no visible NanoDictate HUD owned by the launched agent before Double-Alt'
         } else {

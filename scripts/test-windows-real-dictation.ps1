@@ -1033,7 +1033,75 @@ function Get-RealDictationSessionProbe {
 }
 function Get-RealDictationAudioEndpoint {
     param([string]$DefaultFlow = 'capture')
+    if ($env:ND_TEST_AUDIO_PROBE_MODE -eq 'throw') {
+        throw 'simulated MMDevice enumeration failure'
+    }
     return [pscustomobject]@{ Endpoints = @(); DefaultCapture = $null }
+}
+$script:RealDictationTestActivation = $false
+$script:RealDictationTestEditorTitle = 'nanodictate-real-dictation-test.txt'
+function Start-Process {
+    param([string]$FilePath, $ArgumentList, [switch]$PassThru)
+    $candidate = (@($ArgumentList) -join ' ').Trim().Trim('"')
+    if ($candidate) {
+        $script:RealDictationTestEditorTitle = [System.IO.Path]::GetFileName($candidate)
+    }
+    return [pscustomobject]@{ Id = 4242 }
+}
+function Get-RealDictationProcessWindow {
+    param([int]$ProcessId)
+    if ($ProcessId -eq 4242) {
+        return [pscustomobject]@{
+            Handle = 111; ProcessId = 4242; Visible = $true
+            Title = "$script:RealDictationTestEditorTitle - Notepad"
+            Width = 800; Height = 600
+        }
+    }
+    if ($ProcessId -eq 8675309 -and $script:RealDictationTestActivation) {
+        return [pscustomobject]@{
+            Handle = 222; ProcessId = 8675309; Visible = $true
+            Title = 'NanoDictate'; Width = 220; Height = 178
+        }
+    }
+    return @()
+}
+function Get-RealDictationWindowByTitlePattern {
+    param([string]$Pattern)
+    if ($script:RealDictationTestEditorTitle -match $Pattern) {
+        return [pscustomobject]@{
+            Handle = 111; ProcessId = 4242; Visible = $true
+            Title = "$script:RealDictationTestEditorTitle - Notepad"
+            Width = 800; Height = 600
+        }
+    }
+    return $null
+}
+function Get-RealDictationForegroundWindow {
+    return [pscustomobject]@{
+        Handle = 111; ProcessId = 4242
+        Title = "$script:RealDictationTestEditorTitle - Notepad"
+    }
+}
+function Set-RealDictationForegroundWindow {
+    param([long]$Handle)
+    return $true
+}
+function Send-RealDictationDoubleAlt {
+    param([int]$GapMilliseconds = 90)
+    $script:RealDictationTestActivation = $true
+}
+function Send-RealDictationKey {
+    param([string]$Key)
+    if ($Key -in @('return', 'escape')) {
+        $script:RealDictationTestActivation = $false
+    }
+}
+function Save-RealDictationScreenshot {
+    param([string]$Kind, [long]$Handle, [string]$Path)
+    return [pscustomobject]@{
+        Saved = $false; Path = $Path; Method = 'stub'
+        Width = 0; Height = 0; NonBlankPixels = 0; WindowEvidence = $false
+    }
 }
 function Resolve-VirtualAudioRoute {
     param($Endpoints, $DefaultCaptureEndpoint)
@@ -1070,6 +1138,21 @@ function Invoke-BoundedInstallerProcess {
         [string]$LogDirectory,
         [string]$InnoLogFileName
     )
+    if ($env:ND_TEST_INSTALLER_SUCCESS) {
+        $installDirectory = Join-Path $env:LOCALAPPDATA 'Programs\NanoDictate'
+        New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
+        foreach ($name in @(
+                'NanoDictate.App.exe', 'NanoDictate.App.dll', 'NanoDictate.App.runtimeconfig.json',
+                'nanodictate_core.dll', 'config.example.toml', 'coreclr.dll', 'hostfxr.dll')) {
+            Set-Content -LiteralPath (Join-Path $installDirectory $name) -Value 'simulated payload' -Encoding utf8
+        }
+        $target = $env:ND_TEST_INSTALLER_CONFIG
+        if ($target) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+            Set-Content -LiteralPath $target -Value 'active_provider = "test"' -Encoding utf8
+        }
+        return [pscustomobject]@{ ExitCode = 0 }
+    }
     if ($env:ND_TEST_INSTALLER_MARKER) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $env:ND_TEST_INSTALLER_MARKER) | Out-Null
         Set-Content -LiteralPath $env:ND_TEST_INSTALLER_MARKER -Value 'invoked' -Encoding utf8
@@ -1094,7 +1177,11 @@ function Stop-NanoDictateProcessesUnderPath {
     param([string]$InstallDirectory, [int]$TimeoutSeconds = 15)
     return 0
 }
-Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictateProcessesUnderPath'
+function Start-NanoDictateBackgroundIfNeeded {
+    param([string]$InstallDirectory, [int]$TimeoutSeconds = 30)
+    return @([pscustomobject]@{ Id = 8675309 })
+}
+Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictateProcessesUnderPath', 'Start-NanoDictateBackgroundIfNeeded'
 '@
     Set-Content -LiteralPath (Join-Path $stubScripts 'windows-installer-runner.psm1') `
         -Value $runnerStub -Encoding utf8
@@ -1114,6 +1201,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_INSTALLER_MARKER = $env:ND_TEST_INSTALLER_MARKER
         ND_TEST_INSTALLER_PARTIAL = $env:ND_TEST_INSTALLER_PARTIAL
         ND_TEST_INSTALLER_PARTIAL_MARKER = $env:ND_TEST_INSTALLER_PARTIAL_MARKER
+        ND_TEST_INSTALLER_SUCCESS = $env:ND_TEST_INSTALLER_SUCCESS
+        ND_TEST_AUDIO_PROBE_MODE = $env:ND_TEST_AUDIO_PROBE_MODE
         ND_TEST_REGISTERED_INSTALL_LOCATION = $env:ND_TEST_REGISTERED_INSTALL_LOCATION
     }
     try {
@@ -1150,6 +1239,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_INSTALLER_MARKER = ''
             $env:ND_TEST_INSTALLER_PARTIAL = ''
             $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+            $env:ND_TEST_INSTALLER_SUCCESS = ''
+            $env:ND_TEST_AUDIO_PROBE_MODE = ''
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller -ConfigPath $operatorConfig `
@@ -1213,6 +1304,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_INSTALLER_MARKER = $installerMarker
         $env:ND_TEST_INSTALLER_PARTIAL = ''
         $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+        $env:ND_TEST_INSTALLER_SUCCESS = ''
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = $registeredInstall
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
@@ -1261,6 +1354,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_INSTALLER_MARKER = $partialMarker
         $env:ND_TEST_INSTALLER_PARTIAL = '1'
         $env:ND_TEST_INSTALLER_PARTIAL_MARKER = $partialPayloadMarker
+        $env:ND_TEST_INSTALLER_SUCCESS = ''
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
@@ -1280,6 +1375,89 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         Assert-True 'partial setup: leftovers are removed without an uninstaller' `
             (-not (Test-Path -LiteralPath $partialInstallDirectory)) `
             'partial installation files remained after cleanup'
+
+        # An audio probe outcome must not abort the GUI leg. Run the real
+        # harness once with an MMDevice probe exception and once with a
+        # successful probe that finds no endpoint. Both runs must still install,
+        # launch the editor and reach the recording HUD, while playback and
+        # insertion stay unverified. The two probe outcomes must remain
+        # distinguishable in the evidence.
+        $probeScenarios = @(
+            @{ Name = 'audio probe exception'; Mode = 'throw'; ExpectProbeError = $true }
+            @{ Name = 'audio probe without an endpoint'; Mode = 'empty'; ExpectProbeError = $false }
+        )
+        foreach ($scenario in $probeScenarios) {
+            $probeRoot = Join-Path $failureRoot ('probe-' + [guid]::NewGuid().ToString('N'))
+            $probeAppData = Join-Path $probeRoot 'appdata'
+            $probeLocalAppData = Join-Path $probeRoot 'localappdata'
+            $probeTemp = Join-Path $probeRoot 'temp'
+            $probeEvidence = Join-Path $probeRoot 'evidence'
+            $probeLogs = Join-Path $probeRoot 'logs'
+            New-Item -ItemType Directory -Force -Path `
+                $probeAppData, $probeLocalAppData, $probeTemp, `
+                $probeEvidence, $probeLogs | Out-Null
+            $env:APPDATA = $probeAppData
+            $env:LOCALAPPDATA = $probeLocalAppData
+            $env:RUNNER_TEMP = $probeTemp
+            $env:TMPDIR = $probeTemp
+            $env:TMP = $probeTemp
+            $env:TEMP = $probeTemp
+            $env:ND_TEST_INSTALLER_CONFIG = Join-Path $probeAppData 'NanoDictate\config.toml'
+            $env:ND_TEST_INSTALLER_MARKER = ''
+            $env:ND_TEST_INSTALLER_PARTIAL = ''
+            $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+            $env:ND_TEST_INSTALLER_SUCCESS = '1'
+            $env:ND_TEST_AUDIO_PROBE_MODE = $scenario.Mode
+            $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            & $pwshPath -NoProfile -File $harnessCopy `
+                -Source candidate -InstallerPath $fakeInstaller `
+                -PhraseText 'two words' -EvidenceDirectory $probeEvidence `
+                -LogDirectory $probeLogs *> (Join-Path $probeRoot 'harness.log')
+            $probeExitCode = $LASTEXITCODE
+            Assert-Equal "$($scenario.Name): the GUI leg completes despite the probe outcome" `
+                $probeExitCode 2
+            $probeEvidencePath = Join-Path $probeEvidence 'evidence.json'
+            Assert-True "$($scenario.Name): harness writes evidence" `
+                (Test-Path -LiteralPath $probeEvidencePath -PathType Leaf) 'evidence.json is missing'
+            if (Test-Path -LiteralPath $probeEvidencePath -PathType Leaf) {
+                $probeEvidenceJson = Get-Content -LiteralPath $probeEvidencePath -Raw | ConvertFrom-Json
+                $probeSegments = @($probeEvidenceJson.segments)
+                $probeErrorSegments = @($probeSegments | Where-Object { $_.name -eq 'audio endpoint probe' })
+                if ($scenario.ExpectProbeError) {
+                    Assert-True "$($scenario.Name): the original probe error is recorded" `
+                        ($probeErrorSegments.Count -eq 1 -and
+                            $probeErrorSegments[0].detail -match 'simulated MMDevice enumeration failure') `
+                        'the probe error segment is missing or does not name the original error'
+                } else {
+                    Assert-True "$($scenario.Name): a successful probe is not reported as an error" `
+                        ($probeErrorSegments.Count -eq 0) `
+                        'a successful probe must not create an audio probe error segment'
+                    $missingEndpoint = @($probeSegments | Where-Object { $_.name -eq 'virtual capture endpoint present' })
+                    Assert-True "$($scenario.Name): the successful probe records the missing endpoint" `
+                        ($missingEndpoint.Count -eq 1 -and -not $missingEndpoint[0].observed) `
+                        'the missing virtual capture endpoint was not recorded as an observed failure'
+                }
+                $guiSegments = @($probeSegments | Where-Object {
+                    $_.name -in @(
+                        'product installed and background agent started',
+                        'HUD appeared after Double-Alt',
+                        'HUD reached the recording phase') -and $_.observed
+                })
+                Assert-Equal "$($scenario.Name): the GUI leg is observed after the probe" `
+                    $guiSegments.Count 3
+                Assert-Equal "$($scenario.Name): the run is a verified GUI leg only" `
+                    $probeEvidenceJson.status 'PARTIAL VERIFIED'
+                Assert-True "$($scenario.Name): playback and insertion stay unverified" `
+                    ((@($probeEvidenceJson.unverifiedSegments) -contains 'WAV rendered into the virtual cable') -and
+                        (@($probeEvidenceJson.unverifiedSegments) -contains 'real STT phrase inserted in editor')) `
+                    'the audio leg must remain unverified'
+                $renderedSegments = @($probeSegments | Where-Object { $_.name -eq 'spoken phrase rendered into the virtual cable' })
+                $insertedSegments = @($probeSegments | Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
+                Assert-True "$($scenario.Name): no playback or insertion is credited" `
+                    ($renderedSegments.Count -eq 0 -and $insertedSegments.Count -eq 0) `
+                    'an unresolved audio route must not reach playback or insertion'
+            }
+        }
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
             if ($null -eq $savedEnvironment[$name]) {
