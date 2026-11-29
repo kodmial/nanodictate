@@ -793,6 +793,54 @@ function Get-RealDictationUninstallRegistryPaths {
     )
 }
 
+function Get-RealDictationStartupEntry {
+    <#
+      Reads the per-user NanoDictate startup command that Inno Setup and the
+      Scoop manifest share. A missing key or value is reported as a confirmed
+      absence, while any other registry read failure is reported in Error so
+      the qualification can refuse instead of assuming the entry is absent and
+      letting setup replace an existing installation's startup command.
+      Returns a neutral "absent" record on non-Windows hosts.
+    #>
+    param(
+        [string]$KeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        [string]$ValueName = 'NanoDictate'
+    )
+
+    $entry = [pscustomobject]@{
+        KeyPath = $KeyPath
+        ValueName = $ValueName
+        KeyExists = $false
+        EntryExists = $false
+        Command = ''
+        Error = $null
+    }
+    if (-not (Test-RealDictationPlatform)) {
+        return $entry
+    }
+    try {
+        $key = Get-Item -LiteralPath $KeyPath -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            return $entry
+        }
+        $entry.Error = $_.Exception.Message
+        return $entry
+    }
+    $entry.KeyExists = $true
+    try {
+        $command = $key.GetValue($ValueName)
+    } catch {
+        $entry.Error = $_.Exception.Message
+        return $entry
+    }
+    if ($null -ne $command) {
+        $entry.EntryExists = $true
+        $entry.Command = [string]$command
+    }
+    return $entry
+}
+
 function Get-RealDictationRegisteredInstallation {
     <#
       Finds a NanoDictate installation registered with Windows, regardless of
@@ -1347,6 +1395,7 @@ Export-ModuleMember -Function @(
     'Test-RealDictationPathInside'
     'Resolve-RealDictationScratchDirectory'
     'Get-RealDictationUninstallRegistryPaths'
+    'Get-RealDictationStartupEntry'
     'Get-RealDictationRegisteredInstallation'
     'Resolve-RealDictationConfigBackupDirectory'
     'Backup-RealDictationProviderConfig'

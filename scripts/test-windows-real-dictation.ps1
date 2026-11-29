@@ -790,8 +790,12 @@ Assert-Match 'harness removes partial setup files when no uninstaller exists' `
 Assert-Contains 'harness records an audio probe error instead of aborting' `
     $harness "'audio endpoint probe'"
 Assert-Contains 'harness keeps the GUI leg when the audio probe fails' $harness '$audioProbeError'
+Assert-Contains 'harness reads the shared startup entry through the module helper' `
+    $harness 'Get-RealDictationStartupEntry -KeyPath $startupKeyPath -ValueName ''NanoDictate'''
 Assert-Contains 'harness refuses an existing NanoDictate startup entry' `
     $harness 'existing NanoDictate startup entry already exists'
+Assert-Contains 'harness refuses to assume an unreadable startup entry is absent' `
+    $harness 'Could not read the NanoDictate startup entry'
 Assert-Contains 'harness rechecks the test tab before requesting transcription' `
     $harness 'test-owned editor tab active before requesting transcription'
 Assert-Contains 'harness cancels instead of transcribing into another editor' `
@@ -826,6 +830,11 @@ if (-not (Test-RealDictationPlatform)) {
         ($null -eq (Get-RealDictationRegisteredInstallation)) `
         'a non-Windows host must not probe the Windows registry'
 }
+$missingStartupKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\NanoDictateTest-' + [guid]::NewGuid().ToString('N')
+$missingStartupEntry = Get-RealDictationStartupEntry -KeyPath $missingStartupKey
+Assert-True 'startup entry lookup treats a missing key as a confirmed absence' `
+    (-not $missingStartupEntry.EntryExists -and -not $missingStartupEntry.Error) `
+    'a missing startup key must not be reported as a read failure'
 
 $configRestoreRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('nd-config-restore-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $configRestoreRoot | Out-Null
@@ -1113,6 +1122,30 @@ function Resolve-VirtualAudioRoute {
         PairedRenderReason = 'simulated missing paired render endpoint'
     }
 }
+function Get-RealDictationStartupEntry {
+    param(
+        [string]$KeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        [string]$ValueName = 'NanoDictate'
+    )
+    $entry = [pscustomobject]@{
+        KeyPath = $KeyPath
+        ValueName = $ValueName
+        KeyExists = $true
+        EntryExists = $false
+        Command = ''
+        Error = $null
+    }
+    switch ($env:ND_TEST_STARTUP_ENTRY_MODE) {
+        'existing' {
+            $entry.EntryExists = $true
+            $entry.Command = 'C:\scoop\apps\nanodictate\current\NanoDictate.App.exe'
+        }
+        'error' {
+            $entry.Error = 'simulated registry read failure'
+        }
+    }
+    return $entry
+}
 function Get-RealDictationRegisteredInstallation {
     param([string]$AppId = 'NanoDictate')
     if ($env:ND_TEST_REGISTERED_INSTALL_LOCATION) {
@@ -1204,6 +1237,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_INSTALLER_SUCCESS = $env:ND_TEST_INSTALLER_SUCCESS
         ND_TEST_AUDIO_PROBE_MODE = $env:ND_TEST_AUDIO_PROBE_MODE
         ND_TEST_REGISTERED_INSTALL_LOCATION = $env:ND_TEST_REGISTERED_INSTALL_LOCATION
+        ND_TEST_STARTUP_ENTRY_MODE = $env:ND_TEST_STARTUP_ENTRY_MODE
     }
     try {
         $failureScenarios = @(
@@ -1242,6 +1276,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_INSTALLER_SUCCESS = ''
             $env:ND_TEST_AUDIO_PROBE_MODE = ''
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_STARTUP_ENTRY_MODE = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller -ConfigPath $operatorConfig `
                 -PhraseText 'two words' -EvidenceDirectory $evidenceDirectory `
@@ -1307,6 +1342,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_INSTALLER_SUCCESS = ''
         $env:ND_TEST_AUDIO_PROBE_MODE = ''
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = $registeredInstall
+        $env:ND_TEST_STARTUP_ENTRY_MODE = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $registeredEvidence `
@@ -1329,6 +1365,68 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                 ($registeredFatal.Count -eq 1 -and
                     $registeredFatal[0].detail -match 'registered NanoDictate installation') `
                 'the failure segment did not describe the registered installation'
+        }
+
+        # A startup entry must be protected whether it can be read or not. A
+        # confirmed absence proceeds to setup, an existing entry refuses, and a
+        # registry read failure refuses rather than assuming the value is absent.
+        $startupScenarios = @(
+            @{ Name = 'startup entry absent'; Mode = ''; Refuse = $false; Detail = '' }
+            @{ Name = 'startup entry existing'; Mode = 'existing'; Refuse = $true; Detail = 'existing NanoDictate startup entry' }
+            @{ Name = 'startup entry unreadable'; Mode = 'error'; Refuse = $true; Detail = 'Could not read the NanoDictate startup entry' }
+        )
+        foreach ($scenario in $startupScenarios) {
+            $startupRoot = Join-Path $failureRoot ('startup-' + [guid]::NewGuid().ToString('N'))
+            $startupAppData = Join-Path $startupRoot 'appdata'
+            $startupLocalAppData = Join-Path $startupRoot 'localappdata'
+            $startupTemp = Join-Path $startupRoot 'temp'
+            $startupEvidence = Join-Path $startupRoot 'evidence'
+            $startupLogs = Join-Path $startupRoot 'logs'
+            New-Item -ItemType Directory -Force -Path `
+                $startupAppData, $startupLocalAppData, $startupTemp, `
+                $startupEvidence, $startupLogs | Out-Null
+            $env:APPDATA = $startupAppData
+            $env:LOCALAPPDATA = $startupLocalAppData
+            $env:RUNNER_TEMP = $startupTemp
+            $env:TMPDIR = $startupTemp
+            $env:TMP = $startupTemp
+            $env:TEMP = $startupTemp
+            $env:ND_TEST_INSTALLER_CONFIG = ''
+            $startupMarker = Join-Path $startupRoot 'installer-invoked.txt'
+            $env:ND_TEST_INSTALLER_MARKER = $startupMarker
+            $env:ND_TEST_INSTALLER_PARTIAL = ''
+            $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+            $env:ND_TEST_INSTALLER_SUCCESS = ''
+            $env:ND_TEST_AUDIO_PROBE_MODE = ''
+            $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_STARTUP_ENTRY_MODE = $scenario.Mode
+            & $pwshPath -NoProfile -File $harnessCopy `
+                -Source candidate -InstallerPath $fakeInstaller `
+                -PhraseText 'two words' -EvidenceDirectory $startupEvidence `
+                -LogDirectory $startupLogs *> (Join-Path $startupRoot 'harness.log')
+            $startupExitCode = $LASTEXITCODE
+            if ($scenario.Refuse) {
+                Assert-Equal "$($scenario.Name): harness refuses the run" $startupExitCode 1
+                Assert-True "$($scenario.Name): setup is never invoked" `
+                    (-not (Test-Path -LiteralPath $startupMarker)) `
+                    'the installer ran despite an unsafe startup entry state'
+                $startupEvidencePath = Join-Path $startupEvidence 'evidence.json'
+                Assert-True "$($scenario.Name): harness writes evidence after refusing" `
+                    (Test-Path -LiteralPath $startupEvidencePath -PathType Leaf) 'evidence.json is missing'
+                if (Test-Path -LiteralPath $startupEvidencePath -PathType Leaf) {
+                    $startupEvidenceJson = Get-Content -LiteralPath $startupEvidencePath -Raw | ConvertFrom-Json
+                    $startupFatal = @($startupEvidenceJson.segments | Where-Object { $_.name -eq 'qualification harness' })
+                    Assert-True "$($scenario.Name): evidence names the startup guard" `
+                        ($startupFatal.Count -eq 1 -and
+                            $startupFatal[0].detail -match [regex]::Escape($scenario.Detail)) `
+                        'the failure segment did not describe the startup entry guard'
+                }
+            } else {
+                Assert-Equal "$($scenario.Name): harness proceeds to the installer" $startupExitCode 1
+                Assert-True "$($scenario.Name): a confirmed absent entry does not block setup" `
+                    (Test-Path -LiteralPath $startupMarker -PathType Leaf) `
+                    'the installer was never invoked despite a confirmed absent startup entry'
+            }
         }
 
         # A failed setup that leaves payload files without unins000.exe must
@@ -1357,6 +1455,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_INSTALLER_SUCCESS = ''
         $env:ND_TEST_AUDIO_PROBE_MODE = ''
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+        $env:ND_TEST_STARTUP_ENTRY_MODE = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $partialEvidence `
@@ -1409,6 +1508,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_INSTALLER_SUCCESS = '1'
             $env:ND_TEST_AUDIO_PROBE_MODE = $scenario.Mode
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_STARTUP_ENTRY_MODE = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $probeEvidence `
@@ -1523,6 +1623,8 @@ Assert-Contains 'module accepts only capture and render default flows' `
     $module '[ValidateSet(''capture'', ''render'')][string]$DefaultFlow'
 Assert-Contains 'module requires a usable render id for a reachable route' `
     $module '$pairedRenderUsable'
+Assert-Contains 'module distinguishes an unreadable startup entry from an absent one' `
+    $module 'Get-RealDictationStartupEntry'
 
 $interop = Read-Text 'scripts/windows-real-dictation-interop.cs'
 Assert-Contains 'interop injects real keyboard input' $interop 'SendInput(1, new[] { input }'

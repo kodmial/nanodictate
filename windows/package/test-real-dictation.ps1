@@ -586,14 +586,16 @@ try {
     # uninstall registration, so the guards above would miss it: setup would
     # replace its startup command and uninstall would delete it.
     $startupKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    $existingStartup = $null
-    try {
-        $existingStartup = (Get-ItemProperty -LiteralPath $startupKeyPath -Name 'NanoDictate' -ErrorAction Stop).NanoDictate
-    } catch {
-        $existingStartup = $null
+    # Treat only a confirmed missing key or value as absent. Any other read
+    # failure must stop the run: setup can still write the shared value, so
+    # assuming absence could replace a startup command the qualification does
+    # not own.
+    $startupEntry = Get-RealDictationStartupEntry -KeyPath $startupKeyPath -ValueName 'NanoDictate'
+    if ($startupEntry.Error) {
+        throw "Could not read the NanoDictate startup entry at ${startupKeyPath}: $($startupEntry.Error). The qualification cannot prove that setup would not replace an existing startup command, so it refuses to run."
     }
-    if ($existingStartup) {
-        throw "An existing NanoDictate startup entry already exists at $startupKeyPath pointing at '$existingStartup'. Setup would replace it and uninstall would delete it, so the qualification refuses to run; remove the existing installation or startup entry first."
+    if ($startupEntry.EntryExists) {
+        throw "An existing NanoDictate startup entry already exists at $startupKeyPath pointing at '$($startupEntry.Command)'. Setup would replace it and uninstall would delete it, so the qualification refuses to run; remove the existing installation or startup entry first."
     }
     $installationOwned = $true
     $configTarget = Join-Path $env:APPDATA 'NanoDictate\config.toml'
