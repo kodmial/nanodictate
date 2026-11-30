@@ -1369,6 +1369,17 @@ function New-RealDictationForegroundGuard {
     return [NanoDictate.RealDictation.ForegroundGuard]::new($Handle, $TitlePattern)
 }
 
+function New-RealDictationAgentJob {
+    <#
+      Creates a kill-on-close Windows job object for the launched product
+      processes. If the harness exits before it has confirmed termination, the
+      OS closes the job and terminates its members, so a still-running agent
+      cannot deliver a pending insertion after the foreground guard is gone.
+    #>
+    Initialize-RealDictationInterop
+    return [NanoDictate.RealDictation.AgentProcessJob]::new()
+}
+
 function ConvertTo-RealDictationWindow {
     param($Window)
 
@@ -1598,6 +1609,7 @@ Export-ModuleMember -Function @(
     'Get-RealDictationDesktopWindow'
     'Get-RealDictationEditorTabInfo'
     'New-RealDictationForegroundGuard'
+    'New-RealDictationAgentJob'
     'Set-RealDictationForegroundWindow'
     'Get-RealDictationEditorText'
     'Save-RealDictationScreenshot'

@@ -91,6 +91,7 @@ $configBackupPath = $null
 $configExistedBefore = $false
 $configCleanupRequired = $false
 $agentProcessIds = @()
+$agentJob = $null
 # Foreground guards are deliberately retained through the whole run. A hidden
 # HUD or a quiet injected-input interval cannot prove that insertion and its
 # rollback have finished, so they may only be disposed once the launched agent
@@ -921,14 +922,37 @@ try {
         Add-Segment -Name 'operator config applied' -Observed $true -Detail 'copied the supplied provider config to %APPDATA%\NanoDictate\config.toml (never uploaded; any previous file is restored after the run)'
     }
 
+    # Put the launched agent in a kill-on-close job object before it can
+    # receive a provider result. If this harness exits unexpectedly, Windows
+    # terminates the job members, so the foreground guard is never released
+    # while a still-running agent could deliver a pending insertion elsewhere.
+    $agentJob = New-RealDictationAgentJob
     $agents = @(Start-NanoDictateBackgroundIfNeeded -InstallDirectory $installedDirectory -TimeoutSeconds 30)
+    $agentProcessIds = @($agents | ForEach-Object { [int]$_.Id })
+    try {
+        foreach ($agentProcessId in $agentProcessIds) {
+            $agentJob.Assign($agentProcessId)
+        }
+    } catch {
+        $assignmentError = $_
+        # Without the job boundary the run cannot guarantee that an agent
+        # survives the harness safely, so stop the launched processes and fail
+        # before any dictation is attempted.
+        foreach ($agentProcessId in $agentProcessIds) {
+            Stop-Process -Id $agentProcessId -Force -ErrorAction SilentlyContinue
+        }
+        $agentJob.Dispose()
+        $agentJob = $null
+        throw "Could not isolate the launched NanoDictate agent in a kill-on-close job object: $($assignmentError.Exception.Message)"
+    }
     if ($agents.Count -ne 1) {
         throw "Expected exactly one NanoDictate background agent after install, found $($agents.Count)"
     }
-    $agentProcessIds = @($agents | ForEach-Object { [int]$_.Id })
     $guiFlags.AppLaunched = $true
     Add-Segment -Name 'product installed and background agent started' -Observed $true -Detail (
-        "one NanoDictate.App agent (pid $($agents[0].Id)) from $installedDirectory")
+        "one NanoDictate.App agent (pid $($agents[0].Id)) from $installedDirectory; isolated in a kill-on-close job object")
+    Add-Segment -Name 'launched agent isolated from harness exit' -Observed $true -Detail (
+        'the agent runs in a kill-on-close job object, so Windows terminates it if the harness exits before confirming termination')
 
     if (-not (Test-Path -LiteralPath $configTarget)) {
         # First-use bootstrap happens just after the agent starts; allow the
@@ -1353,24 +1377,55 @@ try {
     # Local runs intentionally leave the editor untouched rather than risk
     # destroying another tab or unsaved work.
     $cleanupFailed = $false
+    $stopHelperError = $null
     try {
         if ($installedDirectory -and $installationOwned) {
             $null = Stop-NanoDictateProcessesUnderPath -InstallDirectory $installedDirectory -TimeoutSeconds 15
         }
     } catch {
+        $stopHelperError = $_
         $cleanupFailed = $true
         Write-Warning "Could not stop the NanoDictate background agent: $_"
-        Add-Limitation "The qualification could not stop the NanoDictate background agent ($($_.Exception.Message)); launched agent termination was not confirmed."
     }
     # A hidden HUD or a quiet input interval is not proof that insertion and
     # rollback finished, so the guard stays active until every launched agent
     # process is gone. Keeping it through the editor read also prevents a late
     # insertion from being redirected if focus changes after the stop hotkey.
-    # An unconfirmed stop is a cleanup failure: exiting must not look like a
-    # safe run while a launched agent could still deliver pending input.
+    # If the graceful stop helper failed or left a process behind, escalate to
+    # the kill-on-close job before releasing the guard.
     $remainingAgents = @($agentProcessIds | Where-Object {
         $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue)
     })
+    $agentTerminationForced = $false
+    if ($remainingAgents.Count -gt 0) {
+        $agentTerminationForced = $true
+        $cleanupFailed = $true
+        if ($null -ne $agentJob) {
+            try {
+                $agentJob.Terminate()
+            } catch {
+                Write-Warning "Could not terminate the launched-agent job: $_"
+            }
+        }
+        foreach ($remainingAgent in $remainingAgents) {
+            try {
+                Stop-Process -Id ([int]$remainingAgent) -Force -ErrorAction Stop
+            } catch {
+                Write-Warning "Could not force-stop launched agent pid ${remainingAgent}: $_"
+            }
+        }
+        $terminationStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $terminationTimeoutSeconds = 15
+        while ($terminationStopwatch.Elapsed.TotalSeconds -lt $terminationTimeoutSeconds) {
+            $remainingAgents = @($agentProcessIds | Where-Object {
+                $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue)
+            })
+            if ($remainingAgents.Count -eq 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     if ($remainingAgents.Count -eq 0) {
         foreach ($guard in $script:retainedForegroundGuards) {
             try {
@@ -1380,11 +1435,25 @@ try {
             }
         }
         $script:retainedForegroundGuards.Clear()
+        if ($null -ne $agentJob) {
+            $agentJob.Dispose()
+            $agentJob = $null
+        }
+        if ($null -ne $stopHelperError) {
+            Add-Limitation "The qualification stop helper failed ($($stopHelperError.Exception.Message)); the launched agent process(es) were force-terminated before the foreground guard was released."
+        } elseif ($agentTerminationForced) {
+            Add-Limitation "The stop helper returned but launched agent process(es) remained; they were force-terminated before the foreground guard was released."
+        }
     } else {
         $cleanupFailed = $true
-        Add-Limitation "Launched agent process(es) $($remainingAgents -join ', ') could not be confirmed terminated after the stop request; insertion completion is unconfirmed, so the foreground guard remained active until the harness exited."
-        Write-Warning ("The foreground guard remains active because launched agent process(es) {0} could not be confirmed terminated; it is released when the harness exits." -f
-            ($remainingAgents -join ', '))
+        $exitBoundary = if ($null -ne $agentJob) {
+            'The kill-on-close job object remains open, so Windows terminates them when the harness exits.'
+        } else {
+            'No kill-on-close job object remains, so termination after harness exit is not guaranteed.'
+        }
+        Add-Limitation "Launched agent process(es) $($remainingAgents -join ', ') could not be confirmed terminated after the stop request; insertion completion is unconfirmed, so the foreground guard remained active until the harness exits. $exitBoundary"
+        Write-Warning ("The foreground guard remains active because launched agent process(es) {0} could not be confirmed terminated. {1}" -f
+            ($remainingAgents -join ', '), $exitBoundary)
     }
     $uninstallConfirmed = $false
     $partialInstallation = $false

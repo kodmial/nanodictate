@@ -1239,7 +1239,11 @@ function Start-Process {
 }
 function Get-RealDictationProcessWindow {
     param([int]$ProcessId)
-    $agentId = if ($env:ND_TEST_AGENT_NEVER_EXITS) { $PID } else { $script:RealDictationTestAgentId }
+    $agentId = if ($env:ND_TEST_AGENT_PID) {
+        [int]$env:ND_TEST_AGENT_PID
+    } else {
+        $script:RealDictationTestAgentId
+    }
     if ($ProcessId -eq 4242) {
         return [pscustomobject]@{
             Handle = 111; ProcessId = 4242; Visible = $true
@@ -1332,11 +1336,40 @@ function New-RealDictationForegroundGuard {
     $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
     $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
         if ($env:ND_TEST_GUARD_EVENTS) {
-            Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'dispose'
+            $agentAlive = $false
+            if ($env:ND_TEST_AGENT_PID) {
+                $agentAlive = $null -ne (Get-Process -Id ([int]$env:ND_TEST_AGENT_PID) `
+                    -ErrorAction SilentlyContinue)
+            }
+            $eventName = if ($agentAlive) { 'dispose-agent-alive' } else { 'dispose' }
+            Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value $eventName
         }
     }
     $script:RealDictationTestGuard = $guard
     return $guard
+}
+function New-RealDictationAgentJob {
+    if ($env:ND_TEST_GUARD_EVENTS) {
+        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'job-create'
+    }
+    $job = [pscustomobject]@{}
+    $job | Add-Member -MemberType ScriptMethod -Name Assign -Value {
+        param([int]$ProcessId)
+        if ($env:ND_TEST_GUARD_EVENTS) {
+            Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value "job-assign:$ProcessId"
+        }
+    }
+    $job | Add-Member -MemberType ScriptMethod -Name Terminate -Value {
+        if ($env:ND_TEST_GUARD_EVENTS) {
+            Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'job-terminate'
+        }
+    }
+    $job | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        if ($env:ND_TEST_GUARD_EVENTS) {
+            Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'job-dispose'
+        }
+    }
+    return $job
 }
 function New-RealDictationPhraseWav {
     param([string]$Text, [string]$Path)
@@ -1532,10 +1565,10 @@ function Stop-NanoDictateProcessesUnderPath {
 }
 function Start-NanoDictateBackgroundIfNeeded {
     param([string]$InstallDirectory, [int]$TimeoutSeconds = 30)
-    if ($env:ND_TEST_AGENT_NEVER_EXITS) {
-        # The harness process itself is a real process that remains alive, so
-        # the harness must observe an unconfirmed agent stop.
-        return @([pscustomobject]@{ Id = $PID })
+    if ($env:ND_TEST_AGENT_PID) {
+        # A separate process can outlive a failed graceful stop, so the harness
+        # must exercise the job/hard-termination path rather than its own PID.
+        return @([pscustomobject]@{ Id = [int]$env:ND_TEST_AGENT_PID })
     }
     return @([pscustomobject]@{ Id = 8675309 })
 }
@@ -1574,7 +1607,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_HUD_WAIT_THROW = $env:ND_TEST_HUD_WAIT_THROW
         ND_TEST_GUARD_INSERTION_ACTIVE = $env:ND_TEST_GUARD_INSERTION_ACTIVE
         ND_TEST_GUARD_RESUME_AFTER_QUIET = $env:ND_TEST_GUARD_RESUME_AFTER_QUIET
-        ND_TEST_AGENT_NEVER_EXITS = $env:ND_TEST_AGENT_NEVER_EXITS
+        ND_TEST_AGENT_PID = $env:ND_TEST_AGENT_PID
         ND_TEST_AGENT_STOP_FAILS = $env:ND_TEST_AGENT_STOP_FAILS
     }
     try {
@@ -1588,7 +1621,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
-        $env:ND_TEST_AGENT_NEVER_EXITS = ''
+        $env:ND_TEST_AGENT_PID = ''
         $env:ND_TEST_AGENT_STOP_FAILS = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
@@ -2321,11 +2354,10 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             Fail 'HUD wait failure: harness writes evidence' 'evidence.json is missing'
         }
 
-        # If the launched agent cannot be confirmed terminated, the foreground
-        # guard must stay installed and cleanup must fail instead of exiting as
-        # though the insertion target were safe. The harness process itself is
-        # returned as the agent so the stop helper can fail while a real
-        # process remains alive.
+        # A separate agent process can outlive a failed graceful stop. The
+        # harness must escalate to the kill-on-close job/hard termination, keep
+        # the foreground guard active until the agent is confirmed gone, and
+        # never dispose the guard while that independent process still runs.
         $unconfirmedRoot = Join-Path $failureRoot ('agent-unconfirmed-' + [guid]::NewGuid().ToString('N'))
         $unconfirmedAppData = Join-Path $unconfirmedRoot 'appdata'
         $unconfirmedLocalAppData = Join-Path $unconfirmedRoot 'localappdata'
@@ -2335,6 +2367,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         New-Item -ItemType Directory -Force -Path `
             $unconfirmedAppData, $unconfirmedLocalAppData, $unconfirmedTemp, `
             $unconfirmedEvidence, $unconfirmedLogs | Out-Null
+        $unconfirmedAgent = Start-Process -FilePath $pwshPath `
+            -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120') -PassThru
         $env:APPDATA = $unconfirmedAppData
         $env:LOCALAPPDATA = $unconfirmedLocalAppData
         $env:RUNNER_TEMP = $unconfirmedTemp
@@ -2359,7 +2393,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
-        $env:ND_TEST_AGENT_NEVER_EXITS = '1'
+        $env:ND_TEST_AGENT_PID = [string]$unconfirmedAgent.Id
         $env:ND_TEST_AGENT_STOP_FAILS = '1'
         $unconfirmedEventsPath = Join-Path $unconfirmedRoot 'guard-events.log'
         $env:ND_TEST_GUARD_EVENTS = $unconfirmedEventsPath
@@ -2368,27 +2402,41 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             -PhraseText 'two words' -EvidenceDirectory $unconfirmedEvidence `
             -LogDirectory $unconfirmedLogs *> (Join-Path $unconfirmedRoot 'harness.log')
         $unconfirmedExitCode = $LASTEXITCODE
-        $env:ND_TEST_AGENT_NEVER_EXITS = ''
+        $env:ND_TEST_AGENT_PID = ''
         $env:ND_TEST_AGENT_STOP_FAILS = ''
         $env:ND_TEST_GUARD_EVENTS = ''
-        Assert-Equal 'unconfirmed agent stop: harness fails cleanup' `
-            $unconfirmedExitCode 1
+        $unconfirmedAgentStillRunning = $null -ne (Get-Process -Id $unconfirmedAgent.Id `
+            -ErrorAction SilentlyContinue)
         $unconfirmedEvents = @(if (Test-Path -LiteralPath $unconfirmedEventsPath -PathType Leaf) {
             Get-Content -LiteralPath $unconfirmedEventsPath
         })
-        Assert-True 'unconfirmed agent stop: the guard is never disposed' `
+        Assert-Equal 'failed stop with separate agent: harness fails cleanup' `
+            $unconfirmedExitCode 1
+        Assert-True 'failed stop with separate agent: the independent agent is terminated' `
+            (-not $unconfirmedAgentStillRunning) `
+            "separate agent pid $($unconfirmedAgent.Id) is still running"
+        Assert-True 'failed stop with separate agent: the guard is disposed only after the agent is gone' `
             ([Array]::IndexOf($unconfirmedEvents, 'guard-create') -ge 0 -and
-                [Array]::IndexOf($unconfirmedEvents, 'dispose') -lt 0) `
+                [Array]::IndexOf($unconfirmedEvents, 'dispose') -ge 0 -and
+                [Array]::IndexOf($unconfirmedEvents, 'dispose-agent-alive') -lt 0) `
             "guard events: $($unconfirmedEvents -join ', ')"
+        Assert-True 'failed stop with separate agent: the job is assigned and terminated' `
+            ([Array]::IndexOf($unconfirmedEvents, 'job-create') -ge 0 -and
+                [Array]::IndexOf($unconfirmedEvents, "job-assign:$($unconfirmedAgent.Id)") -ge 0 -and
+                [Array]::IndexOf($unconfirmedEvents, 'job-terminate') -ge 0) `
+            "guard events: $($unconfirmedEvents -join ', ')"
+        if ($unconfirmedAgentStillRunning) {
+            Stop-Process -Id $unconfirmedAgent.Id -Force -ErrorAction SilentlyContinue
+        }
         $unconfirmedEvidencePath = Join-Path $unconfirmedEvidence 'evidence.json'
         if (Test-Path -LiteralPath $unconfirmedEvidencePath -PathType Leaf) {
             $unconfirmedEvidenceJson = Get-Content -LiteralPath $unconfirmedEvidencePath -Raw | ConvertFrom-Json
-            Assert-True 'unconfirmed agent stop: evidence records the cleanup failure' `
+            Assert-True 'failed stop with separate agent: evidence records the forced termination' `
                 (@($unconfirmedEvidenceJson.limitations |
-                    Where-Object { $_ -match 'could not be confirmed terminated' }).Count -eq 1) `
-                'the evidence does not record the unconfirmed agent stop'
+                    Where-Object { $_ -match 'force-terminated before the foreground guard was released' }).Count -eq 1) `
+                'the evidence does not record the forced agent termination'
         } else {
-            Fail 'unconfirmed agent stop: harness writes evidence' 'evidence.json is missing'
+            Fail 'failed stop with separate agent: harness writes evidence' 'evidence.json is missing'
         }
 
         # A delayed insertion can start only after the HUD has hidden and the
@@ -2486,7 +2534,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
-        $env:ND_TEST_AGENT_NEVER_EXITS = ''
+        $env:ND_TEST_AGENT_PID = ''
         $env:ND_TEST_AGENT_STOP_FAILS = ''
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
@@ -2640,6 +2688,20 @@ Assert-Contains 'interop removes the insertion filter when the guard is disposed
     $interop 'UnhookWindowsHookEx'
 Assert-Contains 'interop enumerates all visible desktop windows' `
     $interop 'FindDesktopWindows'
+Assert-Contains 'interop creates a kill-on-close job object for launched agents' `
+    $interop 'JobObjectLimitKillOnJobClose'
+Assert-Contains 'interop assigns launched processes to the job object' `
+    $interop 'AssignProcessToJobObject'
+Assert-Contains 'interop terminates the launched-agent job' `
+    $interop 'TerminateJobObject'
+Assert-Contains 'module exposes the launched-agent job boundary' `
+    (Read-Text 'scripts/windows-real-dictation.psm1') 'New-RealDictationAgentJob'
+Assert-Contains 'harness isolates the launched agent in the job boundary' `
+    $harness '$agentJob = New-RealDictationAgentJob'
+Assert-Contains 'harness assigns the launched agent to the job' `
+    $harness '$agentJob.Assign($agentProcessId)'
+Assert-Contains 'harness terminates the job before releasing the guard' `
+    $harness '$agentJob.Terminate()'
 
 $validation = Read-Text 'windows/VALIDATION.md'
 Assert-Contains 'validation documents the opt-in workflow' $validation 'windows-real-dictation.yml'

@@ -309,6 +309,103 @@ namespace NanoDictate.RealDictation
         }
     }
 
+    /// <summary>
+    /// Owns the launched product processes in a Windows job object configured
+    /// with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. If the harness exits before it
+    /// has confirmed agent termination, closing the job terminates its members
+    /// so a pending insertion cannot be delivered after the foreground guard
+    /// is gone.
+    /// </summary>
+    public sealed class AgentProcessJob : IDisposable
+    {
+        private IntPtr _handle;
+
+        public AgentProcessJob()
+        {
+            _handle = Native.CreateJobObject(IntPtr.Zero, null);
+            if (_handle == IntPtr.Zero)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject failed");
+            }
+            var limits = new Native.JobObjectExtendedLimitInformation();
+            limits.BasicLimitInformation.LimitFlags = Native.JobObjectLimitKillOnJobClose;
+            int length = Marshal.SizeOf(typeof(Native.JobObjectExtendedLimitInformation));
+            IntPtr buffer = Marshal.AllocHGlobal(length);
+            try
+            {
+                Marshal.StructureToPtr(limits, buffer, false);
+                if (!Native.SetInformationJobObject(
+                        _handle, Native.JobObjectExtendedLimitInformationClass, buffer, (uint)length))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastWin32Error(), "SetInformationJobObject failed");
+                }
+            }
+            catch
+            {
+                Native.CloseHandle(_handle);
+                _handle = IntPtr.Zero;
+                throw;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        public void Assign(int processId)
+        {
+            if (_handle == IntPtr.Zero)
+            {
+                throw new ObjectDisposedException(nameof(AgentProcessJob));
+            }
+            IntPtr process = Native.OpenProcess(
+                Native.ProcessSetQuota | Native.ProcessTerminate, false, processId);
+            if (process == IntPtr.Zero)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcess failed");
+            }
+            try
+            {
+                if (!Native.AssignProcessToJobObject(_handle, process))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastWin32Error(), "AssignProcessToJobObject failed");
+                }
+            }
+            finally
+            {
+                Native.CloseHandle(process);
+            }
+        }
+
+        public void Terminate()
+        {
+            if (_handle == IntPtr.Zero)
+            {
+                return;
+            }
+            if (!Native.TerminateJobObject(_handle, 1))
+            {
+                int error = Marshal.GetLastWin32Error();
+                // ERROR_ACCESS_DENIED means the job is already terminating.
+                if (error != Native.ErrorAccessDenied)
+                {
+                    throw new Win32Exception(error, "TerminateJobObject failed");
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_handle != IntPtr.Zero)
+            {
+                Native.CloseHandle(_handle);
+                _handle = IntPtr.Zero;
+            }
+        }
+    }
+
     public static class Native
     {
         // ---------------------------------------------------------------
@@ -1422,6 +1519,11 @@ namespace NanoDictate.RealDictation
         private const int SmCxScreen = 0;
         private const int SmCyScreen = 1;
         private const uint Synchronize = 0x00100000;
+        internal const uint ProcessTerminate = 0x0001;
+        internal const uint ProcessSetQuota = 0x0100;
+        internal const int JobObjectExtendedLimitInformationClass = 9;
+        internal const uint JobObjectLimitKillOnJobClose = 0x00002000;
+        internal const int ErrorAccessDenied = 5;
         private const ushort VtLpwstr = 31;
 
         private static readonly Guid ClsidMmDeviceEnumerator = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
@@ -1474,6 +1576,42 @@ namespace NanoDictate.RealDictation
             public int Top;
             public int Right;
             public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct JobObjectBasicLimitInformation
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct IoCounters
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct JobObjectExtendedLimitInformation
+        {
+            public JobObjectBasicLimitInformation BasicLimitInformation;
+            public IoCounters IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -1973,11 +2111,24 @@ namespace NanoDictate.RealDictation
         [DllImport("kernel32.dll")]
         private static extern uint WTSGetActiveConsoleSessionId();
 
-        [DllImport("kernel32.dll")]
-        private static extern IntPtr OpenProcess(uint desiredAccess, bool inherit, int processId);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool SetInformationJobObject(
+            IntPtr job, int informationClass, IntPtr information, uint length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool TerminateJobObject(IntPtr job, uint exitCode);
 
         [DllImport("kernel32.dll")]
-        private static extern bool CloseHandle(IntPtr handle);
+        internal static extern IntPtr OpenProcess(uint desiredAccess, bool inherit, int processId);
+
+        [DllImport("kernel32.dll")]
+        internal static extern bool CloseHandle(IntPtr handle);
 
         [DllImport("user32.dll", EntryPoint = "WaitForInputIdle")]
         private static extern uint WaitForInputIdleNative(IntPtr process, uint milliseconds);
