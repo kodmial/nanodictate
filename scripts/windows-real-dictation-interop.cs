@@ -120,8 +120,9 @@ namespace NanoDictate.RealDictation
 
         /// <summary>
         /// Monotonic tick count of the most recent injected keyboard event.
-        /// Insertion and rollback both use SendInput, so the harness can keep
-        /// the guard active until this input stream has been quiet.
+        /// This is diagnostic only: a quiet interval does not prove that an
+        /// insertion or its rollback has finished, so the harness keeps the
+        /// guard active until the launched agent has terminated.
         /// </summary>
         public long LastInjectedInputMilliseconds
         {

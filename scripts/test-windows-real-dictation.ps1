@@ -873,16 +873,18 @@ Assert-NotContains 'harness no longer polls foreground ownership in the HUD wait
     $harness 'HoldForegroundHandle'
 Assert-Contains 'harness requires the guarded stop to have requested transcription' `
     $harness '$insertionTargetHeld = [bool]$stop.InsertionTargetHeld'
-Assert-Contains 'harness waits for insertion input to settle after the HUD hides' `
-    $harness 'Wait-RealDictationInsertionSettled'
-Assert-Contains 'harness keeps the foreground guard until injected input is quiet' `
+Assert-Contains 'harness retains every foreground guard for the whole run' `
+    $harness '$script:retainedForegroundGuards.Add($guard)'
+Assert-NotContains 'harness does not treat a quiet input interval as insertion completion' `
     $harness 'LastInjectedInputMilliseconds'
+Assert-NotContains 'harness no longer disposes the guard while insertion may still be in flight' `
+    $harness 'Wait-RealDictationInsertionSettled'
 Assert-Contains 'harness retains the guard when the HUD wait throws' `
     $harness '$waitError = $_'
-Assert-Contains 'harness disposes the guard only after insertion settles' `
-    $harness 'if ($null -ne $guard -and [bool]$hidden.Hidden -and $insertionSettled) {'
-Assert-Contains 'harness withholds insertion credit when completion is unconfirmed' `
-    $harness '$null -eq $waitError -and $insertionSettled -and'
+Assert-Match 'harness disposes guards only after stopping the launched agent' `
+    $harness '(?s)Stop-NanoDictateProcessesUnderPath -InstallDirectory \$installedDirectory.*?\$remainingAgents = @\(\$agentProcessIds.*?if \(\$remainingAgents\.Count -eq 0\).*?\$guard\.Dispose\(\)'
+Assert-Match 'harness keeps insertion credit independent of a quiet interval' `
+    $harness '(?s)\$insertionTargetHeld = \[bool\]\(\$requested.*?\$null -eq \$waitError -and\s+\$postStopEditorIsolation\.Isolated'
 Assert-Contains 'harness checks that the editor exposes only the test document' `
     $harness 'single-document editor before activation'
 Assert-Contains 'harness refuses to activate dictation in a multi-document editor' `
@@ -1307,6 +1309,9 @@ function Get-RealDictationEditorTabInfo {
 }
 function New-RealDictationForegroundGuard {
     param([long]$Handle, [string]$TitlePattern)
+    if ($env:ND_TEST_GUARD_EVENTS) {
+        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'guard-create'
+    }
     $guard = [pscustomobject]@{
         ForegroundLost = $false
         CancelSent = $false
@@ -1323,11 +1328,8 @@ function New-RealDictationForegroundGuard {
         if ($env:ND_TEST_GUARD_EVENTS) {
             Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'dispose'
         }
-        if ($env:ND_TEST_GUARD_LOST_AT_COMPLETION) {
-            $this.ForegroundLost = $true
-            $this.CancelSent = $true
-        }
     }
+    $script:RealDictationTestGuard = $guard
     return $guard
 }
 function New-RealDictationPhraseWav {
@@ -1342,6 +1344,12 @@ function Invoke-RealDictationWavPlayback {
 }
 function Get-RealDictationEditorText {
     param([long]$Handle, [switch]$UseClipboardFallback)
+    if ($env:ND_TEST_GUARD_RESUME_AFTER_QUIET -and $env:ND_TEST_GUARD_EVENTS) {
+        # Simulate a provider insertion that starts only after the HUD hid and
+        # after an initially quiet input stream (including before its first
+        # injected event). The guard must still be active at this point.
+        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'insertion-resumed-after-quiet'
+    }
     $content = if ($script:RealDictationTestEditorPath -and
         (Test-Path -LiteralPath $script:RealDictationTestEditorPath -PathType Leaf)) {
         Get-Content -LiteralPath $script:RealDictationTestEditorPath -Raw
@@ -1368,6 +1376,11 @@ function Send-RealDictationKey {
     param([string]$Key)
     if ($env:ND_TEST_GUARD_EVENTS -and $Key -eq 'escape') {
         Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'escape'
+    }
+    if ($env:ND_TEST_GUARD_LOST_AT_COMPLETION -and $script:RealDictationTestGuard -and
+        $Key -eq 'return') {
+        $script:RealDictationTestGuard.ForegroundLost = $true
+        $script:RealDictationTestGuard.CancelSent = $true
     }
     if ($env:ND_TEST_HUD_IGNORE_RETURN -and $Key -eq 'return') {
         return
@@ -1502,6 +1515,9 @@ function Invoke-BoundedInstallerProcess {
 }
 function Stop-NanoDictateProcessesUnderPath {
     param([string]$InstallDirectory, [int]$TimeoutSeconds = 15)
+    if ($env:ND_TEST_GUARD_EVENTS) {
+        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'agent-stop'
+    }
     return 0
 }
 function Start-NanoDictateBackgroundIfNeeded {
@@ -1542,6 +1558,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_GUARD_EVENTS = $env:ND_TEST_GUARD_EVENTS
         ND_TEST_HUD_WAIT_THROW = $env:ND_TEST_HUD_WAIT_THROW
         ND_TEST_GUARD_INSERTION_ACTIVE = $env:ND_TEST_GUARD_INSERTION_ACTIVE
+        ND_TEST_GUARD_RESUME_AFTER_QUIET = $env:ND_TEST_GUARD_RESUME_AFTER_QUIET
     }
     try {
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
@@ -1553,6 +1570,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_EVENTS = ''
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+        $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -2241,6 +2259,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
         $env:ND_TEST_HUD_IGNORE_RETURN = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+        $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
         $env:ND_TEST_HUD_WAIT_THROW = '1'
         $waitThrowEventsPath = Join-Path $waitThrowRoot 'guard-events.log'
         $env:ND_TEST_GUARD_EVENTS = $waitThrowEventsPath
@@ -2260,8 +2279,17 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         Assert-True 'HUD wait failure: cancellation is sent while the guard is active' `
             ([Array]::IndexOf($waitThrowEvents, 'escape') -ge 0) `
             "guard events: $($waitThrowEvents -join ', ')"
-        Assert-True 'HUD wait failure: the guard is not disposed without confirmed completion' `
-            ([Array]::IndexOf($waitThrowEvents, 'dispose') -lt 0) `
+        $waitThrowGuardIndex = [Array]::IndexOf($waitThrowEvents, 'guard-create')
+        $waitThrowStopIndex = -1
+        for ($index = $waitThrowGuardIndex + 1; $index -lt $waitThrowEvents.Count; $index++) {
+            if ($waitThrowEvents[$index] -eq 'agent-stop') {
+                $waitThrowStopIndex = $index
+                break
+            }
+        }
+        Assert-True 'HUD wait failure: the guard stays active until the agent is stopped' `
+            ($waitThrowGuardIndex -ge 0 -and $waitThrowStopIndex -gt $waitThrowGuardIndex -and
+                [Array]::IndexOf($waitThrowEvents, 'dispose') -gt $waitThrowStopIndex) `
             "guard events: $($waitThrowEvents -join ', ')"
         $waitThrowEvidencePath = Join-Path $waitThrowEvidence 'evidence.json'
         if (Test-Path -LiteralPath $waitThrowEvidencePath -PathType Leaf) {
@@ -2274,25 +2302,27 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             Fail 'HUD wait failure: harness writes evidence' 'evidence.json is missing'
         }
 
-        # When the HUD hides before an in-flight insertion finishes, the guard
-        # must stay active until the injected-input stream is quiet. Simulate a
-        # product that keeps injecting input and prove the guard is retained.
-        $settleRoot = Join-Path $failureRoot ('insertion-settle-' + [guid]::NewGuid().ToString('N'))
-        $settleAppData = Join-Path $settleRoot 'appdata'
-        $settleLocalAppData = Join-Path $settleRoot 'localappdata'
-        $settleTemp = Join-Path $settleRoot 'temp'
-        $settleEvidence = Join-Path $settleRoot 'evidence'
-        $settleLogs = Join-Path $settleRoot 'logs'
+        # A delayed insertion can start only after the HUD has hidden and the
+        # injected-input stream has already been quiet, including before its
+        # first event. Simulate that late insertion during the editor read and
+        # prove the guard is still active: it may only be disposed after the
+        # launched agent has been stopped.
+        $resumeRoot = Join-Path $failureRoot ('insertion-resume-' + [guid]::NewGuid().ToString('N'))
+        $resumeAppData = Join-Path $resumeRoot 'appdata'
+        $resumeLocalAppData = Join-Path $resumeRoot 'localappdata'
+        $resumeTemp = Join-Path $resumeRoot 'temp'
+        $resumeEvidence = Join-Path $resumeRoot 'evidence'
+        $resumeLogs = Join-Path $resumeRoot 'logs'
         New-Item -ItemType Directory -Force -Path `
-            $settleAppData, $settleLocalAppData, $settleTemp, `
-            $settleEvidence, $settleLogs | Out-Null
-        $env:APPDATA = $settleAppData
-        $env:LOCALAPPDATA = $settleLocalAppData
-        $env:RUNNER_TEMP = $settleTemp
-        $env:TMPDIR = $settleTemp
-        $env:TMP = $settleTemp
-        $env:TEMP = $settleTemp
-        $env:ND_TEST_INSTALLER_CONFIG = Join-Path $settleAppData 'NanoDictate\config.toml'
+            $resumeAppData, $resumeLocalAppData, $resumeTemp, `
+            $resumeEvidence, $resumeLogs | Out-Null
+        $env:APPDATA = $resumeAppData
+        $env:LOCALAPPDATA = $resumeLocalAppData
+        $env:RUNNER_TEMP = $resumeTemp
+        $env:TMPDIR = $resumeTemp
+        $env:TMP = $resumeTemp
+        $env:TEMP = $resumeTemp
+        $env:ND_TEST_INSTALLER_CONFIG = Join-Path $resumeAppData 'NanoDictate\config.toml'
         $env:ND_TEST_INSTALLER_MARKER = ''
         $env:ND_TEST_INSTALLER_PARTIAL = ''
         $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
@@ -2308,39 +2338,55 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
         $env:ND_TEST_HUD_IGNORE_RETURN = ''
         $env:ND_TEST_HUD_WAIT_THROW = ''
-        $env:ND_TEST_GUARD_INSERTION_ACTIVE = '1'
-        $settleEventsPath = Join-Path $settleRoot 'guard-events.log'
-        $env:ND_TEST_GUARD_EVENTS = $settleEventsPath
+        # No injected input has been observed yet: the quiet interval starts
+        # before the delayed insertion's first event.
+        $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+        $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = '1'
+        $resumeEventsPath = Join-Path $resumeRoot 'guard-events.log'
+        $env:ND_TEST_GUARD_EVENTS = $resumeEventsPath
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
-            -PhraseText 'two words' -EvidenceDirectory $settleEvidence `
-            -LogDirectory $settleLogs -ResultTimeoutSeconds 5 `
-            *> (Join-Path $settleRoot 'harness.log')
-        $settleExitCode = $LASTEXITCODE
+            -PhraseText 'two words' -EvidenceDirectory $resumeEvidence `
+            -LogDirectory $resumeLogs -ResultTimeoutSeconds 5 `
+            *> (Join-Path $resumeRoot 'harness.log')
+        $resumeExitCode = $LASTEXITCODE
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+        $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
         $env:ND_TEST_GUARD_EVENTS = ''
-        Assert-Equal 'insertion settle timeout: harness reports partial verification' `
-            $settleExitCode 2
-        $settleEvents = @(if (Test-Path -LiteralPath $settleEventsPath -PathType Leaf) {
-            Get-Content -LiteralPath $settleEventsPath
+        Assert-Equal 'delayed insertion: harness still reports full verification' `
+            $resumeExitCode 0
+        $resumeEvents = @(if (Test-Path -LiteralPath $resumeEventsPath -PathType Leaf) {
+            Get-Content -LiteralPath $resumeEventsPath
         })
-        Assert-True 'insertion settle timeout: the guard is not disposed while input is still active' `
-            ([Array]::IndexOf($settleEvents, 'dispose') -lt 0) `
-            "guard events: $($settleEvents -join ', ')"
-        $settleEvidencePath = Join-Path $settleEvidence 'evidence.json'
-        if (Test-Path -LiteralPath $settleEvidencePath -PathType Leaf) {
-            $settleEvidenceJson = Get-Content -LiteralPath $settleEvidencePath -Raw | ConvertFrom-Json
-            Assert-True 'insertion settle timeout: evidence records the retained guard' `
-                (@($settleEvidenceJson.limitations |
-                    Where-Object { $_ -match 'still injecting keyboard input after the HUD hid' }).Count -eq 1) `
-                'the evidence does not record the unsettled insertion'
-            $settleInserted = @($settleEvidenceJson.segments |
+        $resumeGuardIndex = [Array]::IndexOf($resumeEvents, 'guard-create')
+        $resumeInsertionIndex = [Array]::IndexOf($resumeEvents, 'insertion-resumed-after-quiet')
+        $resumeStopIndex = -1
+        for ($index = $resumeGuardIndex + 1; $index -lt $resumeEvents.Count; $index++) {
+            if ($resumeEvents[$index] -eq 'agent-stop') {
+                $resumeStopIndex = $index
+                break
+            }
+        }
+        $resumeDisposeIndex = [Array]::IndexOf($resumeEvents, 'dispose')
+        Assert-True 'delayed insertion: the quiet interval ends before the first insertion event' `
+            ($resumeGuardIndex -ge 0 -and $resumeInsertionIndex -gt $resumeGuardIndex) `
+            "guard events: $($resumeEvents -join ', ')"
+        Assert-True 'delayed insertion: the guard is not disposed when the delayed insertion resumes' `
+            ($resumeDisposeIndex -gt $resumeInsertionIndex) `
+            "guard events: $($resumeEvents -join ', ')"
+        Assert-True 'delayed insertion: the guard is disposed only after the agent stops' `
+            ($resumeStopIndex -gt $resumeInsertionIndex -and $resumeDisposeIndex -gt $resumeStopIndex) `
+            "guard events: $($resumeEvents -join ', ')"
+        $resumeEvidencePath = Join-Path $resumeEvidence 'evidence.json'
+        if (Test-Path -LiteralPath $resumeEvidencePath -PathType Leaf) {
+            $resumeEvidenceJson = Get-Content -LiteralPath $resumeEvidencePath -Raw | ConvertFrom-Json
+            $resumeInserted = @($resumeEvidenceJson.segments |
                 Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
-            Assert-True 'insertion settle timeout: insertion is not credited' `
-                ($settleInserted.Count -eq 1 -and -not $settleInserted[0].observed) `
-                'an unsettled insertion must not be credited'
+            Assert-True 'delayed insertion: the protected insertion is still credited' `
+                ($resumeInserted.Count -eq 1 -and $resumeInserted[0].observed) `
+                'a delayed insertion protected by the retained guard should be credited'
         } else {
-            Fail 'insertion settle timeout: harness writes evidence' 'evidence.json is missing'
+            Fail 'delayed insertion: harness writes evidence' 'evidence.json is missing'
         }
 
         $env:ND_TEST_AUDIO_ROUTE = ''
@@ -2350,6 +2396,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_EVENTS = ''
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+        $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
             if ($null -eq $savedEnvironment[$name]) {
@@ -2492,7 +2539,7 @@ Assert-Contains 'interop filters only injected insertion input' `
     $interop 'LlkhfInjected'
 Assert-Contains 'interop lets the Escape cancellation through the insertion filter' `
     $interop 'Native.VkEscape'
-Assert-Contains 'interop tracks the last injected input for insertion settling' `
+Assert-Contains 'interop exposes the last injected input as diagnostics only' `
     $interop 'LastInjectedInputMilliseconds'
 Assert-Contains 'interop records every injected keyboard event' `
     $interop 'Interlocked.Exchange(ref _lastInjectedInputMilliseconds, Environment.TickCount64)'
