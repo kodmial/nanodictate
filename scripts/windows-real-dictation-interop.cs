@@ -79,6 +79,15 @@ namespace NanoDictate.RealDictation
     /// a provider result cannot be inserted into another document. Unlike a
     /// polling loop, the WinEvent hook reports the change before the harness
     /// has to observe it on its own schedule.
+    ///
+    /// The guard also installs a low-level keyboard hook while it is active.
+    /// The product inserts text with SendInput, so if the foreground or active
+    /// tab changes during provider completion, the injected keystrokes are
+    /// discarded before the new target receives them. That closes the
+    /// asynchronous gap between a WinEvent notification and its Escape
+    /// cancellation: even a late cancel cannot spill the transcript into
+    /// another application or Notepad tab. Escape itself is always passed
+    /// through so the product can still cancel.
     /// </summary>
     public sealed class ForegroundGuard : IDisposable
     {
@@ -86,9 +95,11 @@ namespace NanoDictate.RealDictation
         private readonly Regex _titlePattern;
         private readonly object _gate = new object();
         private readonly Native.WinEventProc _callback;
+        private readonly Native.LowLevelKeyboardProc _keyboardCallback;
         private Thread _thread;
         private uint _threadId;
         private IntPtr _hook;
+        private IntPtr _keyboardHook;
         private ManualResetEventSlim _ready;
         private volatile bool _foregroundLost;
         private volatile bool _cancelSent;
@@ -100,6 +111,7 @@ namespace NanoDictate.RealDictation
             _target = new IntPtr(targetHandle);
             _titlePattern = new Regex(titlePattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             _callback = OnWinEvent;
+            _keyboardCallback = OnKeyboardEvent;
         }
 
         public bool ForegroundLost { get { return _foregroundLost; } }
@@ -152,6 +164,15 @@ namespace NanoDictate.RealDictation
                 {
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "SetWinEventHook failed");
                 }
+                _keyboardHook = Native.SetWindowsHookEx(
+                    Native.WhKeyboardLl,
+                    _keyboardCallback,
+                    Native.GetModuleHandle(null),
+                    0);
+                if (_keyboardHook == IntPtr.Zero)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetWindowsHookEx failed");
+                }
                 _ready.Set();
                 Native.Message message;
                 while (!_disposed && Native.GetMessage(out message, IntPtr.Zero, 0, 0) > 0)
@@ -167,6 +188,11 @@ namespace NanoDictate.RealDictation
             }
             finally
             {
+                if (_keyboardHook != IntPtr.Zero)
+                {
+                    Native.UnhookWindowsHookEx(_keyboardHook);
+                    _keyboardHook = IntPtr.Zero;
+                }
                 if (_hook != IntPtr.Zero)
                 {
                     Native.UnhookWinEvent(_hook);
@@ -184,6 +210,49 @@ namespace NanoDictate.RealDictation
             }
         }
 
+        private IntPtr OnKeyboardEvent(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code < 0 || _disposed)
+            {
+                return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+            }
+            var data = (Native.KeyboardHookData)Marshal.PtrToStructure(
+                lParam, typeof(Native.KeyboardHookData));
+            bool injected = (data.Flags &
+                (Native.LlkhfInjected | Native.LlkhfLowerIlInjected)) != 0;
+            if (!injected)
+            {
+                return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+            }
+            // The product's Escape cancellation must still reach it even while
+            // insertions are being discarded.
+            if ((int)data.VirtualKeyCode == Native.VkEscape)
+            {
+                return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+            }
+            if (IsTargetActive())
+            {
+                return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+            }
+            // The target is no longer safe. Set the loss flag and request the
+            // product's cancellation, then discard this injected keystroke.
+            // Because the low-level hook runs on the input path, the text
+            // cannot reach another window or tab even if the asynchronous
+            // WinEvent cancellation has not completed yet.
+            CheckTarget();
+            return new IntPtr(1);
+        }
+
+        private bool IsTargetActive()
+        {
+            if (Native.GetForegroundWindow() != _target)
+            {
+                return false;
+            }
+            string title = Native.ReadWindowText(_target.ToInt64());
+            return _titlePattern.IsMatch(title ?? string.Empty);
+        }
+
         private void CheckTarget()
         {
             if (_disposed)
@@ -192,13 +261,7 @@ namespace NanoDictate.RealDictation
             }
             lock (_gate)
             {
-                bool active = Native.GetForegroundWindow() == _target;
-                if (active)
-                {
-                    string title = Native.ReadWindowText(_target.ToInt64());
-                    active = _titlePattern.IsMatch(title ?? string.Empty);
-                }
-                if (active)
+                if (IsTargetActive())
                 {
                     return;
                 }
@@ -1312,12 +1375,15 @@ namespace NanoDictate.RealDictation
 
         private const int VkLMenu = 0xA4;
         private const int VkReturn = 0x0D;
-        private const int VkEscape = 0x1B;
+        internal const int VkEscape = 0x1B;
         private const int VkControl = 0x11;
         internal const uint EventSystemForeground = 0x0003;
         internal const uint EventObjectNameChange = 0x800C;
         internal const uint WinEventOutOfContext = 0x0000;
         internal const uint WmQuit = 0x0012;
+        internal const int WhKeyboardLl = 13;
+        internal const uint LlkhfInjected = 0x00000010;
+        internal const uint LlkhfLowerIlInjected = 0x00000002;
         private const uint InputKeyboard = 1;
         private const uint KeyboardEventKeyUp = 0x0002;
         private const uint ShareModeShared = 0;
@@ -1715,6 +1781,18 @@ namespace NanoDictate.RealDictation
         internal delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr window,
             int objectId, int childId, uint threadId, uint time);
 
+        internal delegate IntPtr LowLevelKeyboardProc(int code, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct KeyboardHookData
+        {
+            public uint VirtualKeyCode;
+            public uint ScanCode;
+            public uint Flags;
+            public uint Time;
+            public UIntPtr ExtraInfo;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         internal struct Message
         {
@@ -1781,6 +1859,20 @@ namespace NanoDictate.RealDictation
 
         [DllImport("user32.dll")]
         internal static extern bool UnhookWinEvent(IntPtr hook);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern IntPtr SetWindowsHookEx(int hookType,
+            LowLevelKeyboardProc callback, IntPtr module, uint threadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr CallNextHookEx(IntPtr hook, int code,
+            IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern IntPtr GetModuleHandle(string moduleName);
 
         [DllImport("user32.dll", SetLastError = true)]
         internal static extern int GetMessage(out Message message, IntPtr window,

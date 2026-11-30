@@ -567,10 +567,12 @@ function Invoke-RealDictationGuardedStop {
       the foreground, and the editor window exposes only this run's document.
       The foreground guard is installed before Return and remains active until
       the HUD hides; any focus or title change cancels the recording
-      immediately so the provider result cannot be delivered to another
-      document. The desktop and tab structure are checked again immediately
-      before Return, and once more after provider completion, so a shared
-      insertion target is never credited as a successful insertion.
+      immediately and the guard discards injected insertion keystrokes, so the
+      provider result cannot be delivered to another document even if the
+      asynchronous cancel is late. The foreground, desktop and tab structure
+      are checked again immediately before Return, and once more after provider
+      completion, so a shared insertion target is never credited as a
+      successful insertion.
     #>
     param(
         [Parameter(Mandatory)][int[]]$AgentProcessIds,
@@ -613,7 +615,11 @@ function Invoke-RealDictationGuardedStop {
                 $editorIsolation = Get-RealDictationEditorIsolation `
                     -EditorHandle $EditorHandle -TitlePattern $EditorTitlePattern
                 $editorIsolated = [bool]$editorIsolation.Isolated
-                if ($desktopIsolated -and $editorIsolated) {
+                # Recheck the foreground as the last action before Return. The
+                # desktop and tab inspections take time; if focus changed while
+                # they ran, the guard's event may not have been processed yet,
+                # but CheckNow() observes the change synchronously here.
+                if ($desktopIsolated -and $editorIsolated -and $guard.CheckNow()) {
                     Send-RealDictationKey -Key 'return'
                 } else {
                     $targetActive = $false

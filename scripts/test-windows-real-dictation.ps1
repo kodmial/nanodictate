@@ -879,6 +879,8 @@ Assert-Contains 'harness refuses to activate dictation in a multi-document edito
     $harness 'Refusing to activate dictation in a multi-document editor'
 Assert-Contains 'harness rechecks editor isolation immediately before Return' `
     $harness '$editorIsolation = Get-RealDictationEditorIsolation'
+Assert-Contains 'harness rechecks the foreground after target inspections immediately before Return' `
+    $harness 'if ($desktopIsolated -and $editorIsolated -and $guard.CheckNow()) {'
 Assert-Contains 'harness rechecks the insertion target through provider completion' `
     $harness 'insertion target held through provider completion'
 Assert-Contains 'harness withholds credit when the editor stops being single-document' `
@@ -1187,15 +1189,33 @@ function Get-RealDictationAudioEndpoint {
     if ($env:ND_TEST_AUDIO_PROBE_MODE -eq 'throw') {
         throw 'simulated MMDevice enumeration failure'
     }
+    if ($env:ND_TEST_AUDIO_ROUTE -eq 'virtual') {
+        $capture = [pscustomobject]@{
+            Id = 'virtual-cable-capture'; Name = 'Virtual Cable (capture)'
+            Flow = 'capture'; State = 'active'; FormatTag = 1
+            Channels = 1; SampleRate = 16000; BitsPerSample = 16
+        }
+        $render = [pscustomobject]@{
+            Id = 'virtual-cable-render'; Name = 'Virtual Cable (render)'
+            Flow = 'render'; State = 'active'; FormatTag = 1
+            Channels = 1; SampleRate = 16000; BitsPerSample = 16
+        }
+        return [pscustomobject]@{
+            Endpoints = @($capture, $render)
+            DefaultCapture = $capture
+        }
+    }
     return [pscustomobject]@{ Endpoints = @(); DefaultCapture = $null }
 }
 $script:RealDictationTestActivation = $false
 $script:RealDictationTestEditorTitle = 'nanodictate-real-dictation-test.txt'
+$script:RealDictationTestEditorPath = ''
 function Start-Process {
     param([string]$FilePath, $ArgumentList, [switch]$PassThru)
     $candidate = (@($ArgumentList) -join ' ').Trim().Trim('"')
     if ($candidate) {
         $script:RealDictationTestEditorTitle = [System.IO.Path]::GetFileName($candidate)
+        $script:RealDictationTestEditorPath = $candidate
     }
     return [pscustomobject]@{ Id = 4242 }
 }
@@ -1278,8 +1298,38 @@ function New-RealDictationForegroundGuard {
     }
     $guard | Add-Member -MemberType ScriptMethod -Name Start -Value { }
     $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
-    $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        if ($env:ND_TEST_GUARD_LOST_AT_COMPLETION) {
+            $this.ForegroundLost = $true
+            $this.CancelSent = $true
+        }
+    }
     return $guard
+}
+function New-RealDictationPhraseWav {
+    param([string]$Text, [string]$Path)
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    Set-Content -LiteralPath $Path -Value 'simulated Pcm WAV' -Encoding ascii
+    return [pscustomobject]@{ Voice = 'stub'; Format = '16 kHz 16-bit mono PCM' }
+}
+function Invoke-RealDictationWavPlayback {
+    param([string]$DeviceId, [string]$Path)
+    return 4.0
+}
+function Get-RealDictationEditorText {
+    param([long]$Handle, [switch]$UseClipboardFallback)
+    $content = if ($script:RealDictationTestEditorPath -and
+        (Test-Path -LiteralPath $script:RealDictationTestEditorPath -PathType Leaf)) {
+        Get-Content -LiteralPath $script:RealDictationTestEditorPath -Raw
+    } else {
+        ''
+    }
+    $phrase = if ($env:ND_TEST_EDITOR_PHRASE) { $env:ND_TEST_EDITOR_PHRASE } else { 'two words' }
+    return [pscustomobject]@{
+        Text = $content.TrimEnd() + "`r`n" + $phrase
+        Method = 'stub'
+        Read = $true
+    }
 }
 function Set-RealDictationForegroundWindow {
     param([long]$Handle)
@@ -1304,6 +1354,25 @@ function Save-RealDictationScreenshot {
 }
 function Resolve-VirtualAudioRoute {
     param($Endpoints, $DefaultCaptureEndpoint)
+    if ($env:ND_TEST_AUDIO_ROUTE -eq 'virtual') {
+        $capture = [pscustomobject]@{
+            Id = 'virtual-cable-capture'; Name = 'Virtual Cable (capture)'
+            Flow = 'capture'; State = 'active'
+        }
+        $render = [pscustomobject]@{
+            Id = 'virtual-cable-render'; Name = 'Virtual Cable (render)'
+            Flow = 'render'; State = 'active'
+        }
+        return [pscustomobject]@{
+            VirtualCapture = $capture
+            DefaultCapture = $capture
+            DefaultCaptureIsVirtual = $true
+            CaptureEndpointReachable = $true
+            PairedRender = $render
+            Reason = 'simulated virtual capture route'
+            PairedRenderReason = 'simulated paired render endpoint'
+        }
+    }
     return [pscustomobject]@{
         VirtualCapture = $null
         DefaultCaptureIsVirtual = $false
@@ -1435,10 +1504,16 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_EXTRA_DESKTOP_WINDOW = $env:ND_TEST_EXTRA_DESKTOP_WINDOW
         ND_TEST_EDITOR_TABS = $env:ND_TEST_EDITOR_TABS
         ND_TEST_STARTUP_ENTRY_MODE = $env:ND_TEST_STARTUP_ENTRY_MODE
+        ND_TEST_AUDIO_ROUTE = $env:ND_TEST_AUDIO_ROUTE
+        ND_TEST_GUARD_LOST_AT_COMPLETION = $env:ND_TEST_GUARD_LOST_AT_COMPLETION
+        ND_TEST_EDITOR_PHRASE = $env:ND_TEST_EDITOR_PHRASE
     }
     try {
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
         $env:ND_TEST_EDITOR_TABS = ''
+        $env:ND_TEST_AUDIO_ROUTE = ''
+        $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_EDITOR_PHRASE = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -1933,6 +2008,87 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                     'an unresolved audio route must not reach playback or insertion'
             }
         }
+
+        # A focus change after Return but before provider completion must not be
+        # credited as an insertion. Run the complete stubbed path once as a
+        # control and once with the guard reporting the loss during completion.
+        $guardScenarios = @(
+            @{ Name = 'insertion target held through provider completion'; Lost = $false; ExitCode = 0 }
+            @{ Name = 'focus change during provider completion'; Lost = $true; ExitCode = 2 }
+        )
+        foreach ($scenario in $guardScenarios) {
+            $guardRoot = Join-Path $failureRoot ('guard-' + [guid]::NewGuid().ToString('N'))
+            $guardAppData = Join-Path $guardRoot 'appdata'
+            $guardLocalAppData = Join-Path $guardRoot 'localappdata'
+            $guardTemp = Join-Path $guardRoot 'temp'
+            $guardEvidence = Join-Path $guardRoot 'evidence'
+            $guardLogs = Join-Path $guardRoot 'logs'
+            New-Item -ItemType Directory -Force -Path `
+                $guardAppData, $guardLocalAppData, $guardTemp, `
+                $guardEvidence, $guardLogs | Out-Null
+            $env:APPDATA = $guardAppData
+            $env:LOCALAPPDATA = $guardLocalAppData
+            $env:RUNNER_TEMP = $guardTemp
+            $env:TMPDIR = $guardTemp
+            $env:TMP = $guardTemp
+            $env:TEMP = $guardTemp
+            $env:ND_TEST_INSTALLER_CONFIG = Join-Path $guardAppData 'NanoDictate\config.toml'
+            $env:ND_TEST_INSTALLER_MARKER = ''
+            $env:ND_TEST_INSTALLER_PARTIAL = ''
+            $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+            $env:ND_TEST_INSTALLER_SUCCESS = '1'
+            $env:ND_TEST_AUDIO_PROBE_MODE = ''
+            $env:ND_TEST_AUDIO_ROUTE = 'virtual'
+            $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
+            $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+            $env:ND_TEST_EDITOR_TABS = ''
+            $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+            $env:ND_TEST_EDITOR_PHRASE = 'two words'
+            $env:ND_TEST_GUARD_LOST_AT_COMPLETION = if ($scenario.Lost) { '1' } else { '' }
+            & $pwshPath -NoProfile -File $harnessCopy `
+                -Source candidate -InstallerPath $fakeInstaller `
+                -PhraseText 'two words' -EvidenceDirectory $guardEvidence `
+                -LogDirectory $guardLogs *> (Join-Path $guardRoot 'harness.log')
+            $guardExitCode = $LASTEXITCODE
+            Assert-Equal "$($scenario.Name): harness exit code" `
+                $guardExitCode $scenario.ExitCode
+            $guardEvidencePath = Join-Path $guardEvidence 'evidence.json'
+            Assert-True "$($scenario.Name): harness writes evidence" `
+                (Test-Path -LiteralPath $guardEvidencePath -PathType Leaf) 'evidence.json is missing'
+            if (Test-Path -LiteralPath $guardEvidencePath -PathType Leaf) {
+                $guardEvidenceJson = Get-Content -LiteralPath $guardEvidencePath -Raw | ConvertFrom-Json
+                $guardSegments = @($guardEvidenceJson.segments)
+                $heldSegments = @($guardSegments |
+                    Where-Object { $_.name -eq 'insertion target held through provider completion' })
+                $insertedSegments = @($guardSegments |
+                    Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
+                if ($scenario.Lost) {
+                    Assert-Equal "$($scenario.Name): insertion target is not held" `
+                        $heldSegments.Count 1
+                    Assert-True "$($scenario.Name): the loss is recorded as unverified" `
+                        ($heldSegments.Count -eq 1 -and -not $heldSegments[0].observed) `
+                        'the insertion target segment is missing or was credited'
+                    Assert-True "$($scenario.Name): the phrase is not credited" `
+                        ($insertedSegments.Count -eq 1 -and -not $insertedSegments[0].observed) `
+                        'a focus change during completion must not credit insertion'
+                    Assert-True "$($scenario.Name): evidence names the foreground loss" `
+                        (@($guardEvidenceJson.limitations |
+                            Where-Object { $_ -match 'lost the foreground while the provider was running' }).Count -eq 1) `
+                        'the evidence does not record the provider-completion focus loss'
+                } else {
+                    Assert-True "$($scenario.Name): insertion target remains held" `
+                        ($heldSegments.Count -eq 1 -and $heldSegments[0].observed) `
+                        'the control run did not hold the insertion target'
+                    Assert-True "$($scenario.Name): the phrase is credited" `
+                        ($insertedSegments.Count -eq 1 -and $insertedSegments[0].observed) `
+                        'the control run did not credit the inserted phrase'
+                }
+            }
+        }
+        $env:ND_TEST_AUDIO_ROUTE = ''
+        $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_EDITOR_PHRASE = ''
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
             if ($null -eq $savedEnvironment[$name]) {
@@ -2067,6 +2223,18 @@ Assert-Contains 'interop watches title changes for the guard' `
     $interop 'EventObjectNameChange'
 Assert-Contains 'interop cancels dictation on the guard event thread' `
     $interop 'Native.SendEscapeKey()'
+Assert-Contains 'interop installs a low-level keyboard hook for insertion isolation' `
+    $interop 'SetWindowsHookEx'
+Assert-Contains 'interop uses the low-level keyboard hook type' `
+    $interop 'WhKeyboardLl'
+Assert-Contains 'interop filters only injected insertion input' `
+    $interop 'LlkhfInjected'
+Assert-Contains 'interop lets the Escape cancellation through the insertion filter' `
+    $interop 'Native.VkEscape'
+Assert-Contains 'interop discards injected input when the target is no longer active' `
+    $interop 'return new IntPtr(1);'
+Assert-Contains 'interop removes the insertion filter when the guard is disposed' `
+    $interop 'UnhookWindowsHookEx'
 Assert-Contains 'interop enumerates all visible desktop windows' `
     $interop 'FindDesktopWindows'
 

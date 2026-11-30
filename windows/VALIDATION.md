@@ -190,8 +190,13 @@ provider completes, so it never reports a verified insertion into a target that
 stopped being isolated. Tab inspection that fails closed is reported as not
 isolated. An event-driven foreground guard is installed before the Return
 hotkey; it watches foreground and title changes and sends Escape as soon as the
-test document stops owning the foreground, so a provider result cannot be
-inserted into another document during the transcription wait. Close other
+test document stops owning the foreground. The same guard installs a low-level
+keyboard hook while it is active: because the product inserts with `SendInput`,
+injected insertion keystrokes are discarded if the foreground or active tab is
+no longer this run's document, even if the asynchronous Escape cancellation has
+not been processed yet. Escape itself is always passed through so the product
+can still cancel. The foreground is also rechecked synchronously after the
+desktop and tab inspections and immediately before Return. Close other
 applications and close other Notepad tabs, or use a dedicated Windows session,
 for a local full run.
 
