@@ -72,6 +72,167 @@ namespace NanoDictate.RealDictation
         public string InputDesktopName { get; set; }
     }
 
+    /// <summary>
+    /// Event-driven guard for the qualification editor. It watches foreground
+    /// and title changes on the current desktop and cancels the pending
+    /// dictation as soon as the test document stops owning the foreground, so
+    /// a provider result cannot be inserted into another document. Unlike a
+    /// polling loop, the WinEvent hook reports the change before the harness
+    /// has to observe it on its own schedule.
+    /// </summary>
+    public sealed class ForegroundGuard : IDisposable
+    {
+        private readonly IntPtr _target;
+        private readonly Regex _titlePattern;
+        private readonly object _gate = new object();
+        private readonly Native.WinEventProc _callback;
+        private Thread _thread;
+        private uint _threadId;
+        private IntPtr _hook;
+        private ManualResetEventSlim _ready;
+        private volatile bool _foregroundLost;
+        private volatile bool _cancelSent;
+        private volatile bool _disposed;
+        private Exception _error;
+
+        public ForegroundGuard(long targetHandle, string titlePattern)
+        {
+            _target = new IntPtr(targetHandle);
+            _titlePattern = new Regex(titlePattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            _callback = OnWinEvent;
+        }
+
+        public bool ForegroundLost { get { return _foregroundLost; } }
+        public bool CancelSent { get { return _cancelSent; } }
+
+        public Exception Error
+        {
+            get { lock (_gate) { return _error; } }
+        }
+
+        public void Start()
+        {
+            _ready = new ManualResetEventSlim(false);
+            _thread = new Thread(Run);
+            _thread.IsBackground = true;
+            _thread.Name = "NanoDictate real-dictation foreground guard";
+            _thread.Start();
+            if (!_ready.Wait(5000))
+            {
+                throw new TimeoutException("The foreground guard did not install within 5 seconds.");
+            }
+            var error = Error;
+            if (error != null)
+            {
+                throw new InvalidOperationException("The foreground guard could not be installed.", error);
+            }
+        }
+
+        /// <summary>Checks the target immediately and returns false after a cancel.</summary>
+        public bool CheckNow()
+        {
+            CheckTarget();
+            return !_foregroundLost;
+        }
+
+        private void Run()
+        {
+            try
+            {
+                _threadId = Native.GetCurrentThreadId();
+                _hook = Native.SetWinEventHook(
+                    Native.EventSystemForeground,
+                    Native.EventObjectNameChange,
+                    IntPtr.Zero,
+                    _callback,
+                    0,
+                    0,
+                    Native.WinEventOutOfContext);
+                if (_hook == IntPtr.Zero)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetWinEventHook failed");
+                }
+                _ready.Set();
+                Native.Message message;
+                while (!_disposed && Native.GetMessage(out message, IntPtr.Zero, 0, 0) > 0)
+                {
+                    Native.TranslateMessage(ref message);
+                    Native.DispatchMessage(ref message);
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_gate) { _error = ex; }
+                _ready.Set();
+            }
+            finally
+            {
+                if (_hook != IntPtr.Zero)
+                {
+                    Native.UnhookWinEvent(_hook);
+                    _hook = IntPtr.Zero;
+                }
+            }
+        }
+
+        private void OnWinEvent(IntPtr hook, uint eventType, IntPtr window,
+            int objectId, int childId, uint threadId, uint time)
+        {
+            if (eventType == Native.EventSystemForeground || window == _target)
+            {
+                CheckTarget();
+            }
+        }
+
+        private void CheckTarget()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            lock (_gate)
+            {
+                bool active = Native.GetForegroundWindow() == _target;
+                if (active)
+                {
+                    string title = Native.ReadWindowText(_target.ToInt64());
+                    active = _titlePattern.IsMatch(title ?? string.Empty);
+                }
+                if (active)
+                {
+                    return;
+                }
+                _foregroundLost = true;
+                if (!_cancelSent)
+                {
+                    // Escape is the product's cancellation hotkey. Sending it
+                    // here, on the event thread, closes the window in which a
+                    // provider result could otherwise be delivered elsewhere.
+                    _cancelSent = true;
+                    Native.SendEscapeKey();
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            if (_threadId != 0)
+            {
+                Native.PostThreadMessage(_threadId, Native.WmQuit, IntPtr.Zero, IntPtr.Zero);
+            }
+            if (_thread != null)
+            {
+                _thread.Join(2000);
+            }
+            if (_ready != null)
+            {
+                _ready.Dispose();
+                _ready = null;
+            }
+        }
+    }
+
     public static class Native
     {
         // ---------------------------------------------------------------
@@ -659,6 +820,30 @@ namespace NanoDictate.RealDictation
             return results.ToArray();
         }
 
+        /// <summary>
+        /// Returns every visible top-level window on the current desktop. The
+        /// qualification uses this to refuse a shared desktop that could
+        /// receive the transcript.
+        /// </summary>
+        public static WindowProbe[] FindDesktopWindows()
+        {
+            var results = new List<WindowProbe>();
+            EnumWindows(delegate(IntPtr handle, IntPtr parameter)
+            {
+                if (!IsWindowVisible(handle))
+                {
+                    return true;
+                }
+                var probe = DescribeWindow(handle);
+                if (probe != null && probe.Width > 0 && probe.Height > 0)
+                {
+                    results.Add(probe);
+                }
+                return true;
+            }, IntPtr.Zero);
+            return results.ToArray();
+        }
+
         public static bool FocusWindow(long handle, int timeoutMilliseconds)
         {
             IntPtr target = new IntPtr(handle);
@@ -1129,6 +1314,10 @@ namespace NanoDictate.RealDictation
         private const int VkReturn = 0x0D;
         private const int VkEscape = 0x1B;
         private const int VkControl = 0x11;
+        internal const uint EventSystemForeground = 0x0003;
+        internal const uint EventObjectNameChange = 0x800C;
+        internal const uint WinEventOutOfContext = 0x0000;
+        internal const uint WmQuit = 0x0012;
         private const uint InputKeyboard = 1;
         private const uint KeyboardEventKeyUp = 0x0002;
         private const uint ShareModeShared = 0;
@@ -1523,6 +1712,21 @@ namespace NanoDictate.RealDictation
 
         private delegate bool EnumWindowsProc(IntPtr handle, IntPtr parameter);
 
+        internal delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr window,
+            int objectId, int childId, uint threadId, uint time);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Message
+        {
+            public IntPtr Window;
+            public uint Value;
+            public IntPtr WParam;
+            public IntPtr LParam;
+            public uint Time;
+            public int X;
+            public int Y;
+        }
+
         [DllImport("ole32.dll", PreserveSig = false)]
         private static extern void CoCreateInstance(ref Guid clsid,
             [MarshalAs(UnmanagedType.IUnknown)] object aggregate, uint clsContext,
@@ -1569,7 +1773,28 @@ namespace NanoDictate.RealDictation
         private static extern bool GetWindowRect(IntPtr handle, out Rect rect);
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
+        internal static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
+            IntPtr module, WinEventProc callback, uint processId, uint threadId, uint flags);
+
+        [DllImport("user32.dll")]
+        internal static extern bool UnhookWinEvent(IntPtr hook);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern int GetMessage(out Message message, IntPtr window,
+            uint filterMin, uint filterMax);
+
+        [DllImport("user32.dll")]
+        internal static extern bool TranslateMessage(ref Message message);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr DispatchMessage(ref Message message);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool PostThreadMessage(uint threadId, uint message,
+            IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr handle);
@@ -1635,7 +1860,7 @@ namespace NanoDictate.RealDictation
         private static extern uint GetCurrentProcessId();
 
         [DllImport("kernel32.dll")]
-        private static extern uint GetCurrentThreadId();
+        internal static extern uint GetCurrentThreadId();
 
         [DllImport("kernel32.dll")]
         private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);

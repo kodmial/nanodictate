@@ -802,22 +802,38 @@ Assert-Contains 'harness rechecks the test tab before requesting transcription' 
     $harness 'test-owned editor tab active before requesting transcription'
 Assert-Contains 'harness cancels instead of transcribing into another editor' `
     $harness 'the recording was cancelled so the transcript cannot be inserted into another document'
-Assert-Equal 'harness holds the test editor in both stop paths' `
-    ([regex]::Matches($harness, [regex]::Escape('-HoldForegroundHandle $holdHandle')).Count) 2
-Assert-Contains 'harness reasserts the test editor during provider completion' `
-    $harness 'Set-RealDictationForegroundWindow -Handle $HoldForegroundHandle'
-Assert-Contains 'harness cancels when the insertion target cannot be restored' `
-    $harness '$cancelSent = $true'
-Assert-NotMatch 'harness records no evidence between the stop focus check and the hotkey' `
-    $harness '(?s)\$stopTargetActive = Test-RealDictationActiveEditorWindow(?:(?!if \(\$stopTargetActive\)).)*?\bAdd-Segment\b'
-Assert-Equal 'harness checks both stop targets immediately before Return' `
-    ([regex]::Matches($harness, "(?s)if \(\`$stopTargetActive\) \{\s*Send-RealDictationKey -Key 'return'").Count) 2
+Assert-Contains 'harness requires an isolated desktop before activation' `
+    $harness 'isolated desktop before activation'
+Assert-Contains 'harness refuses a shared desktop before recording' `
+    $harness 'Refusing to activate dictation on a shared desktop'
+Assert-Contains 'harness enumerates every visible desktop window for isolation' `
+    $harness 'Get-RealDictationDesktopWindow'
+Assert-Equal 'harness uses the guarded stop in both stop paths' `
+    ([regex]::Matches($harness, [regex]::Escape('Invoke-RealDictationGuardedStop `')).Count) 2
+Assert-Contains 'harness installs an event-driven foreground guard before Return' `
+    $harness 'New-RealDictationForegroundGuard'
+Assert-Match 'harness checks the guard before sending Return' `
+    $harness '(?s)\$guard\.Start\(\).*?if \(-not \$guard\.CheckNow\(\)\).*?Send-RealDictationKey -Key ''return'''
+Assert-Contains 'harness cancels when the foreground guard reports a loss' `
+    $harness '$guard.CancelSent'
+Assert-Contains 'harness fails closed when the foreground guard cannot be installed' `
+    $harness 'The foreground guard could not be installed'
+Assert-NotContains 'harness no longer polls foreground ownership in the HUD wait' `
+    $harness 'HoldForegroundHandle'
+Assert-Contains 'harness requires the guarded stop to have requested transcription' `
+    $harness '$insertionTargetHeld = [bool]($stop.RequestedTranscription -and -not $stop.ForegroundLost)'
 Assert-Contains 'harness records the activation-time default capture flag' `
     $harness '$audioFlags.DefaultCaptureIsVirtual = $routeReachableAtActivation'
 Assert-Contains 'harness preserves the uninstaller when uninstallation is unconfirmed' `
     $harness '$uninstallConfirmed'
 Assert-Contains 'harness removes only unregistered partial installations' `
     $harness '$partialInstallation'
+Assert-Contains 'harness verifies registration before removing a partial installation' `
+    $harness '$registrationVerified'
+Assert-Contains 'harness preserves a directory whose registration state is unknown' `
+    $harness 'registration state is unknown'
+Assert-NotMatch 'harness does not treat a registration read error as confirmed absence' `
+    $harness '(?s)catch \{\s*\$remainingRegistration = \$null'
 Assert-Contains 'harness exits nonzero when the provider config cannot be restored' `
     $harness '-Failed:([bool]$fatal -or $configRestoreFailed -or $cleanupFailed)'
 
@@ -1156,6 +1172,39 @@ function Get-RealDictationForegroundWindow {
         Title = "$script:RealDictationTestEditorTitle - Notepad"
     }
 }
+function Get-RealDictationDesktopWindow {
+    $windows = @(
+        [pscustomobject]@{
+            Handle = 111; ProcessId = 4242; Visible = $true
+            Title = "$script:RealDictationTestEditorTitle - Notepad"
+            ClassName = 'Notepad'; Width = 800; Height = 600
+        },
+        [pscustomobject]@{
+            Handle = 333; ProcessId = $PID; Visible = $true
+            Title = 'harness'; ClassName = 'ConsoleWindowClass'
+            Width = 800; Height = 600
+        }
+    )
+    if ($env:ND_TEST_EXTRA_DESKTOP_WINDOW) {
+        $windows += [pscustomobject]@{
+            Handle = 444; ProcessId = 5555; Visible = $true
+            Title = 'another editor'; ClassName = 'Notepad'
+            Width = 800; Height = 600
+        }
+    }
+    return $windows
+}
+function New-RealDictationForegroundGuard {
+    param([long]$Handle, [string]$TitlePattern)
+    $guard = [pscustomobject]@{
+        ForegroundLost = $false
+        CancelSent = $false
+    }
+    $guard | Add-Member -MemberType ScriptMethod -Name Start -Value { }
+    $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
+    $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $guard
+}
 function Set-RealDictationForegroundWindow {
     param([long]$Handle)
     return $true
@@ -1213,6 +1262,10 @@ function Get-RealDictationStartupEntry {
 }
 function Get-RealDictationRegisteredInstallation {
     param([string]$AppId = 'NanoDictate')
+    if ($env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER -and
+        (Test-Path -LiteralPath $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER)) {
+        throw 'simulated uninstall registration read failure'
+    }
     if ($env:ND_TEST_REGISTERED_INSTALL_LOCATION) {
         return [pscustomobject]@{
             KeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NanoDictate_is1'
@@ -1302,9 +1355,12 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_INSTALLER_SUCCESS = $env:ND_TEST_INSTALLER_SUCCESS
         ND_TEST_AUDIO_PROBE_MODE = $env:ND_TEST_AUDIO_PROBE_MODE
         ND_TEST_REGISTERED_INSTALL_LOCATION = $env:ND_TEST_REGISTERED_INSTALL_LOCATION
+        ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER
+        ND_TEST_EXTRA_DESKTOP_WINDOW = $env:ND_TEST_EXTRA_DESKTOP_WINDOW
         ND_TEST_STARTUP_ENTRY_MODE = $env:ND_TEST_STARTUP_ENTRY_MODE
     }
     try {
+        $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -1341,6 +1397,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_INSTALLER_SUCCESS = ''
             $env:ND_TEST_AUDIO_PROBE_MODE = ''
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
             $env:ND_TEST_STARTUP_ENTRY_MODE = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller -ConfigPath $operatorConfig `
@@ -1407,6 +1464,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_INSTALLER_SUCCESS = ''
         $env:ND_TEST_AUDIO_PROBE_MODE = ''
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = $registeredInstall
+        $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
@@ -1464,6 +1522,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_INSTALLER_SUCCESS = ''
             $env:ND_TEST_AUDIO_PROBE_MODE = ''
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
             $env:ND_TEST_STARTUP_ENTRY_MODE = $scenario.Mode
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
@@ -1520,6 +1579,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_INSTALLER_SUCCESS = ''
         $env:ND_TEST_AUDIO_PROBE_MODE = ''
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+        $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
@@ -1539,6 +1599,122 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         Assert-True 'partial setup: leftovers are removed without an uninstaller' `
             (-not (Test-Path -LiteralPath $partialInstallDirectory)) `
             'partial installation files remained after cleanup'
+
+        # If the uninstall registration cannot be read, the directory's state is
+        # unknown. The harness must preserve the partial payload and report the
+        # lookup as a cleanup failure instead of deleting a possibly registered
+        # installation.
+        $unreadableRoot = Join-Path $failureRoot ('unreadable-registration-' + [guid]::NewGuid().ToString('N'))
+        $unreadableAppData = Join-Path $unreadableRoot 'appdata'
+        $unreadableLocalAppData = Join-Path $unreadableRoot 'localappdata'
+        $unreadableTemp = Join-Path $unreadableRoot 'temp'
+        $unreadableEvidence = Join-Path $unreadableRoot 'evidence'
+        $unreadableLogs = Join-Path $unreadableRoot 'logs'
+        New-Item -ItemType Directory -Force -Path `
+            $unreadableAppData, $unreadableLocalAppData, $unreadableTemp, `
+            $unreadableEvidence, $unreadableLogs | Out-Null
+        $env:APPDATA = $unreadableAppData
+        $env:LOCALAPPDATA = $unreadableLocalAppData
+        $env:RUNNER_TEMP = $unreadableTemp
+        $env:TMPDIR = $unreadableTemp
+        $env:TMP = $unreadableTemp
+        $env:TEMP = $unreadableTemp
+        $env:ND_TEST_INSTALLER_CONFIG = ''
+        $env:ND_TEST_INSTALLER_MARKER = Join-Path $unreadableRoot 'installer-invoked.txt'
+        $env:ND_TEST_INSTALLER_PARTIAL = '1'
+        $unreadablePayloadMarker = Join-Path $unreadableRoot 'installer-payload-created.txt'
+        $env:ND_TEST_INSTALLER_PARTIAL_MARKER = $unreadablePayloadMarker
+        $env:ND_TEST_INSTALLER_SUCCESS = ''
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
+        $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+        # The marker appears only after setup starts, so the preflight lookup
+        # succeeds while the post-failure cleanup lookup cannot be verified.
+        $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = $unreadablePayloadMarker
+        $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        $unreadableHarnessLog = Join-Path $unreadableRoot 'harness.log'
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller `
+            -PhraseText 'two words' -EvidenceDirectory $unreadableEvidence `
+            -LogDirectory $unreadableLogs *> $unreadableHarnessLog
+        $unreadableExitCode = $LASTEXITCODE
+        Assert-Equal 'unreadable registration: harness reports the installer failure' `
+            $unreadableExitCode 1
+        $unreadableInstallDirectory = Join-Path $unreadableLocalAppData 'Programs\NanoDictate'
+        Assert-True 'unreadable registration: the installation directory is preserved' `
+            (Test-Path -LiteralPath $unreadableInstallDirectory) `
+            'a directory with unknown registration state was deleted'
+        Assert-True 'unreadable registration: the partial payload is preserved for a retry' `
+            (Test-Path -LiteralPath (Join-Path $unreadableInstallDirectory 'partial-install.tmp') -PathType Leaf) `
+            'the partial installation payload was deleted'
+        Assert-True 'unreadable registration: the lookup failure is reported as a cleanup failure' `
+            ((Get-Content -LiteralPath $unreadableHarnessLog -Raw) -match
+                'Could not verify whether the partial installation') `
+            'the harness log does not report the registration lookup failure'
+        $unreadableEvidencePath = Join-Path $unreadableEvidence 'evidence.json'
+        Assert-True 'unreadable registration: harness writes evidence' `
+            (Test-Path -LiteralPath $unreadableEvidencePath -PathType Leaf) 'evidence.json is missing'
+        if (Test-Path -LiteralPath $unreadableEvidencePath -PathType Leaf) {
+            $unreadableEvidenceJson = Get-Content -LiteralPath $unreadableEvidencePath -Raw | ConvertFrom-Json
+            $registrationLimitations = @($unreadableEvidenceJson.limitations |
+                Where-Object { $_ -match 'registration state is unknown' })
+            Assert-True 'unreadable registration: evidence records the preserved directory' `
+                ($registrationLimitations.Count -eq 1) `
+                'the evidence does not explain why the directory was preserved'
+        }
+
+        # A shared desktop is not a safe insertion target. When another
+        # application window is visible before activation, the harness must
+        # refuse to send Double-Alt instead of risking a transcript in another
+        # document.
+        $sharedRoot = Join-Path $failureRoot ('shared-desktop-' + [guid]::NewGuid().ToString('N'))
+        $sharedAppData = Join-Path $sharedRoot 'appdata'
+        $sharedLocalAppData = Join-Path $sharedRoot 'localappdata'
+        $sharedTemp = Join-Path $sharedRoot 'temp'
+        $sharedEvidence = Join-Path $sharedRoot 'evidence'
+        $sharedLogs = Join-Path $sharedRoot 'logs'
+        New-Item -ItemType Directory -Force -Path `
+            $sharedAppData, $sharedLocalAppData, $sharedTemp, `
+            $sharedEvidence, $sharedLogs | Out-Null
+        $env:APPDATA = $sharedAppData
+        $env:LOCALAPPDATA = $sharedLocalAppData
+        $env:RUNNER_TEMP = $sharedTemp
+        $env:TMPDIR = $sharedTemp
+        $env:TMP = $sharedTemp
+        $env:TEMP = $sharedTemp
+        $env:ND_TEST_INSTALLER_CONFIG = Join-Path $sharedAppData 'NanoDictate\config.toml'
+        $env:ND_TEST_INSTALLER_MARKER = ''
+        $env:ND_TEST_INSTALLER_PARTIAL = ''
+        $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+        $env:ND_TEST_INSTALLER_SUCCESS = '1'
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
+        $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+        $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
+        $env:ND_TEST_EXTRA_DESKTOP_WINDOW = '1'
+        $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller `
+            -PhraseText 'two words' -EvidenceDirectory $sharedEvidence `
+            -LogDirectory $sharedLogs *> (Join-Path $sharedRoot 'harness.log')
+        $sharedExitCode = $LASTEXITCODE
+        $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+        Assert-Equal 'shared desktop: harness refuses to activate dictation' $sharedExitCode 1
+        $sharedEvidencePath = Join-Path $sharedEvidence 'evidence.json'
+        Assert-True 'shared desktop: harness writes evidence after refusing' `
+            (Test-Path -LiteralPath $sharedEvidencePath -PathType Leaf) 'evidence.json is missing'
+        if (Test-Path -LiteralPath $sharedEvidencePath -PathType Leaf) {
+            $sharedEvidenceJson = Get-Content -LiteralPath $sharedEvidencePath -Raw | ConvertFrom-Json
+            $isolationSegments = @($sharedEvidenceJson.segments |
+                Where-Object { $_.name -eq 'isolated desktop before activation' })
+            Assert-True 'shared desktop: evidence records the failed isolation check' `
+                ($isolationSegments.Count -eq 1 -and -not $isolationSegments[0].observed) `
+                'the isolation segment is missing or did not fail'
+            $sharedFatal = @($sharedEvidenceJson.segments |
+                Where-Object { $_.name -eq 'qualification harness' })
+            Assert-True 'shared desktop: evidence names the isolation refusal' `
+                ($sharedFatal.Count -eq 1 -and
+                    $sharedFatal[0].detail -match 'Refusing to activate dictation on a shared desktop') `
+                'the failure segment does not describe the shared desktop'
+        }
 
         # An audio probe outcome must not abort the GUI leg. Run the real
         # harness once with an MMDevice probe exception and once with a
@@ -1573,6 +1749,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_INSTALLER_SUCCESS = '1'
             $env:ND_TEST_AUDIO_PROBE_MODE = $scenario.Mode
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
             $env:ND_TEST_STARTUP_ENTRY_MODE = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
@@ -1692,6 +1869,18 @@ Assert-Contains 'module distinguishes an unreadable startup entry from an absent
     $module 'Get-RealDictationStartupEntry'
 Assert-Contains 'module confirms startup absence from enumerated value names' `
     $module '$key.GetValueNames()'
+Assert-Contains 'module distinguishes an unreadable uninstall registration from a missing one' `
+    $module 'Could not read the NanoDictate uninstall registration'
+Assert-Contains 'module opens uninstall keys with errors enabled' `
+    $module '$null = Get-Item -LiteralPath $keyPath -ErrorAction Stop'
+Assert-Contains 'module reads uninstall properties with errors enabled' `
+    $module '$properties = Get-ItemProperty -LiteralPath $keyPath -ErrorAction Stop'
+Assert-NotContains 'module no longer swallows uninstall registration read errors' `
+    $module 'Get-ItemProperty -LiteralPath $keyPath -ErrorAction SilentlyContinue'
+Assert-Contains 'module exposes desktop-window enumeration for isolation checks' `
+    $module 'function Get-RealDictationDesktopWindow'
+Assert-Contains 'module exposes the event-driven foreground guard' `
+    $module 'function New-RealDictationForegroundGuard'
 
 $interop = Read-Text 'scripts/windows-real-dictation-interop.cs'
 Assert-Contains 'interop injects real keyboard input' $interop 'SendInput(1, new[] { input }'
@@ -1719,6 +1908,16 @@ Assert-NotContains 'interop never blocks on synchronous ShowWindow' `
 Assert-Contains 'interop bounds the focus retry with the worker join' $interop 'worker.Join(budget)'
 Assert-Contains 'interop drains the render buffer before crediting playback' `
     $interop 'frames remain queued'
+Assert-Contains 'interop installs a foreground/title WinEvent hook' `
+    $interop 'SetWinEventHook'
+Assert-Contains 'interop watches foreground changes for the guard' `
+    $interop 'EventSystemForeground'
+Assert-Contains 'interop watches title changes for the guard' `
+    $interop 'EventObjectNameChange'
+Assert-Contains 'interop cancels dictation on the guard event thread' `
+    $interop 'Native.SendEscapeKey()'
+Assert-Contains 'interop enumerates all visible desktop windows' `
+    $interop 'FindDesktopWindows'
 
 $validation = Read-Text 'windows/VALIDATION.md'
 Assert-Contains 'validation documents the opt-in workflow' $validation 'windows-real-dictation.yml'

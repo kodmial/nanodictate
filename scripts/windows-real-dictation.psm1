@@ -860,7 +860,9 @@ function Get-RealDictationRegisteredInstallation {
     <#
       Finds a NanoDictate installation registered with Windows, regardless of
       its directory, so the qualification can refuse to modify or uninstall an
-      installation it does not own. Returns $null on non-Windows hosts.
+      installation it does not own. A confirmed missing key is reported as
+      $null; an unreadable key throws instead of being mistaken for absence.
+      Returns $null on non-Windows hosts.
     #>
     param([string]$AppId = 'NanoDictate')
 
@@ -868,10 +870,22 @@ function Get-RealDictationRegisteredInstallation {
         return $null
     }
     foreach ($keyPath in Get-RealDictationUninstallRegistryPaths -AppId $AppId) {
-        if (-not (Test-Path -LiteralPath $keyPath)) {
-            continue
+        try {
+            $null = Get-Item -LiteralPath $keyPath -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                continue
+            }
+            throw "Could not read the NanoDictate uninstall registration at ${keyPath}: $($_.Exception.Message)"
         }
-        $properties = Get-ItemProperty -LiteralPath $keyPath -ErrorAction SilentlyContinue
+        try {
+            $properties = Get-ItemProperty -LiteralPath $keyPath -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                continue
+            }
+            throw "Could not read the NanoDictate uninstall registration at ${keyPath}: $($_.Exception.Message)"
+        }
         $location = ''
         if ($null -ne $properties -and $properties.PSObject.Properties['InstallLocation']) {
             $location = [string]$properties.InstallLocation
@@ -1202,6 +1216,28 @@ function Get-RealDictationProcessWindow {
         ForEach-Object { ConvertTo-RealDictationWindow -Window $_ })
 }
 
+function Get-RealDictationDesktopWindow {
+    <# Returns every visible top-level window on the current desktop. #>
+    Initialize-RealDictationInterop
+    return @([NanoDictate.RealDictation.Native]::FindDesktopWindows() |
+        ForEach-Object { ConvertTo-RealDictationWindow -Window $_ })
+}
+
+function New-RealDictationForegroundGuard {
+    <#
+      Creates an event-driven guard that cancels dictation as soon as the test
+      editor stops owning the foreground or its title stops naming this run's
+      unique document. Start() installs the WinEvent hook; Dispose() removes it.
+    #>
+    param(
+        [Parameter(Mandatory)][long]$Handle,
+        [Parameter(Mandatory)][string]$TitlePattern
+    )
+
+    Initialize-RealDictationInterop
+    return [NanoDictate.RealDictation.ForegroundGuard]::new($Handle, $TitlePattern)
+}
+
 function ConvertTo-RealDictationWindow {
     param($Window)
 
@@ -1427,6 +1463,8 @@ Export-ModuleMember -Function @(
     'Get-RealDictationWindowByTitlePattern'
     'Get-RealDictationForegroundWindow'
     'Get-RealDictationProcessWindow'
+    'Get-RealDictationDesktopWindow'
+    'New-RealDictationForegroundGuard'
     'Set-RealDictationForegroundWindow'
     'Get-RealDictationEditorText'
     'Save-RealDictationScreenshot'
