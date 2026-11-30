@@ -104,6 +104,7 @@ namespace NanoDictate.RealDictation
         private volatile bool _foregroundLost;
         private volatile bool _cancelSent;
         private volatile bool _disposed;
+        private long _lastInjectedInputMilliseconds;
         private Exception _error;
 
         public ForegroundGuard(long targetHandle, string titlePattern)
@@ -116,6 +117,16 @@ namespace NanoDictate.RealDictation
 
         public bool ForegroundLost { get { return _foregroundLost; } }
         public bool CancelSent { get { return _cancelSent; } }
+
+        /// <summary>
+        /// Monotonic tick count of the most recent injected keyboard event.
+        /// Insertion and rollback both use SendInput, so the harness can keep
+        /// the guard active until this input stream has been quiet.
+        /// </summary>
+        public long LastInjectedInputMilliseconds
+        {
+            get { return Interlocked.Read(ref _lastInjectedInputMilliseconds); }
+        }
 
         public Exception Error
         {
@@ -224,6 +235,7 @@ namespace NanoDictate.RealDictation
             {
                 return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
             }
+            Interlocked.Exchange(ref _lastInjectedInputMilliseconds, Environment.TickCount64);
             // The product's Escape cancellation must still reach it even while
             // insertions are being discarded.
             if ((int)data.VirtualKeyCode == Native.VkEscape)

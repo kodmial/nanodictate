@@ -488,6 +488,55 @@ function Wait-RealDictationHudHidden {
     }
 }
 
+function Wait-RealDictationInsertionSettled {
+    <#
+      A hidden HUD does not prove an in-flight insertion or its rollback has
+      finished: cancellation raises the HUD event before the insert returns.
+      The foreground guard observes every injected keyboard event, so keep it
+      active until that input stream has been quiet for a full interval. If the
+      deadline expires, the caller retains the guard instead of removing the
+      only insertion filter while the product may still be typing.
+    #>
+    param(
+        [AllowNull()][object]$Guard,
+        [int]$QuietMilliseconds = 500,
+        [int]$TimeoutSeconds = 5
+    )
+    if ($null -eq $Guard) {
+        return [pscustomobject]@{
+            Settled = $true
+            ElapsedMilliseconds = 0
+            LastInjectedInputMilliseconds = 0
+        }
+    }
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($stopwatch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $lastInjected = if ($null -ne $Guard.PSObject.Properties['LastInjectedInputMilliseconds']) {
+            [long]$Guard.LastInjectedInputMilliseconds
+        } else {
+            0
+        }
+        if ($lastInjected -le 0 -or
+            ([Environment]::TickCount64 - $lastInjected) -ge $QuietMilliseconds) {
+            return [pscustomobject]@{
+                Settled = $true
+                ElapsedMilliseconds = [int]$stopwatch.ElapsedMilliseconds
+                LastInjectedInputMilliseconds = $lastInjected
+            }
+        }
+        Start-Sleep -Milliseconds 25
+    }
+    return [pscustomobject]@{
+        Settled = $false
+        ElapsedMilliseconds = [int]$stopwatch.ElapsedMilliseconds
+        LastInjectedInputMilliseconds = if ($null -ne $Guard.PSObject.Properties['LastInjectedInputMilliseconds']) {
+            [long]$Guard.LastInjectedInputMilliseconds
+        } else {
+            0
+        }
+    }
+}
+
 function Get-RealDictationUnexpectedDesktopWindow {
     <#
       Returns the first visible top-level window that does not belong to this
@@ -653,6 +702,8 @@ function Invoke-RealDictationGuardedStop {
     }
     $hidden = $null
     $timedOut = $false
+    $waitError = $null
+    $insertionSettled = $true
     try {
         $hidden = Wait-RealDictationHudHidden -ProcessIds $AgentProcessIds -TimeoutSeconds $TimeoutSeconds
         if (-not $hidden.Hidden) {
@@ -690,12 +741,44 @@ function Invoke-RealDictationGuardedStop {
                 Start-Sleep -Milliseconds 100
             }
         }
-    } finally {
-        if ($null -ne $guard -and ($null -eq $hidden -or [bool]$hidden.Hidden)) {
-            $guard.Dispose()
+    } catch {
+        $waitError = $_
+        $hidden = [pscustomobject]@{
+            Hidden = $false
+            ElapsedMilliseconds = 0
+        }
+        # The HUD observation failed, so completion is unknown. Cancel while
+        # the guard still filters an in-flight insertion, then retain the guard
+        # rather than removing it on an unconfirmed stop.
+        try {
+            Send-RealDictationKey -Key 'escape'
+        } catch {
+            Add-Limitation "The HUD wait failed after the stop hotkey and the Escape cancellation also failed ($($_.Exception.Message)); insertion completion could not be confirmed."
         }
     }
-    $guardRetained = $null -ne $guard -and -not [bool]$hidden.Hidden
+    if ([bool]$hidden.Hidden -and $requested -and $null -ne $guard) {
+        # A hidden HUD can precede the end of an in-flight insertion or its
+        # rollback. Wait for the guard to observe a quiet injected-input stream;
+        # if it does not settle, retain the guard instead of disposing it.
+        $settleTimeoutSeconds = [Math]::Max(1, [Math]::Min($TimeoutSeconds, 5))
+        try {
+            $settle = Wait-RealDictationInsertionSettled -Guard $guard `
+                -TimeoutSeconds $settleTimeoutSeconds
+            $insertionSettled = [bool]$settle.Settled
+        } catch {
+            $insertionSettled = $false
+            Add-Limitation "The insertion-settle wait failed ($($_.Exception.Message)); the foreground guard remains active because insertion completion could not be confirmed."
+        }
+    }
+    if ($null -ne $waitError) {
+        Add-Limitation "The HUD wait failed after the stop hotkey ($($waitError.Exception.Message)); the recording was cancelled while the foreground guard was active, and the guard remains active because insertion completion could not be confirmed."
+    } elseif (-not $insertionSettled) {
+        Add-Limitation 'The product was still injecting keyboard input after the HUD hid; the foreground guard remains active until insertion and rollback settle.'
+    }
+    if ($null -ne $guard -and [bool]$hidden.Hidden -and $insertionSettled) {
+        $guard.Dispose()
+    }
+    $guardRetained = $null -ne $guard -and (-not [bool]$hidden.Hidden -or -not $insertionSettled)
     $foregroundLost = $null -ne $guard -and
         ([bool]$guard.ForegroundLost -or [bool]$guard.CancelSent)
     $postStopEditorIsolation = Get-RealDictationEditorIsolation -EditorHandle $EditorHandle `
@@ -703,6 +786,7 @@ function Invoke-RealDictationGuardedStop {
     $postStopUnexpectedWindow = Get-RealDictationUnexpectedDesktopWindow `
         -EditorHandle $EditorHandle -AgentProcessIds $AgentProcessIds
     $insertionTargetHeld = [bool]($requested -and -not $foregroundLost -and -not $timedOut -and
+        $null -eq $waitError -and $insertionSettled -and
         $postStopEditorIsolation.Isolated -and $null -eq $postStopUnexpectedWindow)
     if ($requested -and $foregroundLost) {
         Add-Limitation $ForegroundLostLimitation
@@ -728,6 +812,8 @@ function Invoke-RealDictationGuardedStop {
         ElapsedMilliseconds = [int]$hidden.ElapsedMilliseconds
         TimedOut = [bool]$timedOut
         GuardRetained = [bool]$guardRetained
+        InsertionSettled = [bool]$insertionSettled
+        WaitError = $waitError
         RequestedTranscription = $requested
         ForegroundLost = [bool]$foregroundLost
         InsertionTargetHeld = [bool]$insertionTargetHeld
@@ -1163,7 +1249,7 @@ try {
                 Add-Limitation "The HUD did not hide within $noRouteStopTimeoutSeconds seconds after the stop hotkey; the harness sent Escape while the foreground guard was active, so the recording was cancelled without a verified provider result."
             }
             if ($stop.GuardRetained) {
-                Add-Limitation 'The product did not acknowledge cancellation and its launched agent could not be terminated; the foreground guard remained active until process exit.'
+                Add-Limitation 'The foreground guard was retained because cancellation or insertion completion could not be confirmed; it remains active until process exit.'
             }
         } else {
             $wavPath = $PhraseWav
@@ -1225,7 +1311,7 @@ try {
                 Add-Limitation "The HUD did not hide within $ResultTimeoutSeconds seconds after the stop hotkey; the harness sent Escape while the foreground guard was active, so insertion is unverified."
             }
             if ($stop.GuardRetained) {
-                Add-Limitation 'The product did not acknowledge cancellation and its launched agent could not be terminated; the foreground guard remained active until process exit.'
+                Add-Limitation 'The foreground guard was retained because cancellation or insertion completion could not be confirmed; it remains active until process exit.'
             }
 
             # Re-focus the editor and verify that its active tab still names
