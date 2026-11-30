@@ -462,18 +462,61 @@ function Watch-RealDictationHud {
 }
 
 function Wait-RealDictationHudHidden {
+    <#
+      Waits for the agent-owned HUD to hide. When HoldForegroundHandle names
+      the test editor, the editor is reasserted as the foreground window on
+      every poll so the product's SendInput insertion cannot land in another
+      document while the provider is still running. If the editor cannot be
+      restored, Escape cancels the pending transcription instead of allowing
+      a late transcript to be delivered elsewhere.
+    #>
     param(
         [Parameter(Mandatory)][int[]]$ProcessIds,
-        [int]$TimeoutSeconds = 10
+        [int]$TimeoutSeconds = 10,
+        [long]$HoldForegroundHandle = 0,
+        [string]$HoldForegroundTitlePattern = ''
     )
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $holdForeground = $HoldForegroundHandle -gt 0 -and -not [string]::IsNullOrEmpty($HoldForegroundTitlePattern)
+    $foregroundLost = $false
+    $cancelSent = $false
     while ($stopwatch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-        if ($null -eq (Find-RealDictationHudWindow -ProcessIds $ProcessIds)) {
-            return [pscustomobject]@{ Hidden = $true; ElapsedMilliseconds = [int]$stopwatch.ElapsedMilliseconds }
+        if ($holdForeground) {
+            $foreground = Get-RealDictationForegroundWindow
+            $targetActive = Test-RealDictationActiveEditorWindow -Foreground $foreground `
+                -EditorHandle $HoldForegroundHandle -TitlePattern $HoldForegroundTitlePattern
+            if (-not $targetActive) {
+                # The product inserts into whatever window owns the foreground
+                # when the provider result arrives, so restore the test editor
+                # before checking whether the HUD has hidden.
+                $foregroundLost = $true
+                $null = Set-RealDictationForegroundWindow -Handle $HoldForegroundHandle -TimeoutMilliseconds 500
+                $foreground = Get-RealDictationForegroundWindow
+                $targetActive = Test-RealDictationActiveEditorWindow -Foreground $foreground `
+                    -EditorHandle $HoldForegroundHandle -TitlePattern $HoldForegroundTitlePattern
+                if (-not $targetActive -and -not $cancelSent) {
+                    # Cancelling is the only safe option when the target cannot
+                    # be restored; a late transcript must not be inserted into
+                    # an unrelated foreground window.
+                    Send-RealDictationKey -Key 'escape'
+                    $cancelSent = $true
+                }
+            }
         }
-        Start-Sleep -Milliseconds 100
+        if ($null -eq (Find-RealDictationHudWindow -ProcessIds $ProcessIds)) {
+            return [pscustomobject]@{
+                Hidden = $true
+                ElapsedMilliseconds = [int]$stopwatch.ElapsedMilliseconds
+                ForegroundLost = [bool]$foregroundLost
+            }
+        }
+        Start-Sleep -Milliseconds 50
     }
-    return [pscustomobject]@{ Hidden = $false; ElapsedMilliseconds = [int]$stopwatch.ElapsedMilliseconds }
+    return [pscustomobject]@{
+        Hidden = $false
+        ElapsedMilliseconds = [int]$stopwatch.ElapsedMilliseconds
+        ForegroundLost = [bool]$foregroundLost
+    }
 }
 
 try {
@@ -847,20 +890,31 @@ try {
             $stopForeground = Get-RealDictationForegroundWindow
             $stopTargetActive = Test-RealDictationActiveEditorWindow -Foreground $stopForeground `
                 -EditorHandle $notepadWindow.Handle -TitlePattern $editorTitlePattern
+            # The focus check and the hotkey must be adjacent: recording the
+            # evidence segment first would give another window time to take the
+            # foreground before Return requests transcription.
+            if ($stopTargetActive) {
+                Send-RealDictationKey -Key 'return'
+            } else {
+                Send-RealDictationKey -Key 'escape'
+            }
             Add-Segment -Name 'test-owned editor tab active before stopping dictation' -Observed $stopTargetActive -Detail (
                 "foreground is '{0}' (pid {1}); expected this run's unique file '{2}'" -f
                     $(if ($stopForeground) { $stopForeground.Title } else { '<none>' }),
                     $(if ($stopForeground) { $stopForeground.ProcessId } else { 0 }),
                     $editorFileStem)
-            if ($stopTargetActive) {
-                Send-RealDictationKey -Key 'return'
-            } else {
-                Send-RealDictationKey -Key 'escape'
+            if (-not $stopTargetActive) {
                 Add-Limitation 'The test-owned editor tab lost the foreground before the stop hotkey; the recording was cancelled without requesting transcription.'
             }
-            $hidden = Wait-RealDictationHudHidden -ProcessIds $agentProcessIds -TimeoutSeconds 20
+            $holdHandle = if ($stopTargetActive) { $notepadWindow.Handle } else { 0 }
+            $holdPattern = if ($stopTargetActive) { $editorTitlePattern } else { '' }
+            $hidden = Wait-RealDictationHudHidden -ProcessIds $agentProcessIds -TimeoutSeconds 20 `
+                -HoldForegroundHandle $holdHandle -HoldForegroundTitlePattern $holdPattern
             Add-Segment -Name 'dictation stopped cleanly' -Observed $hidden.Hidden -Detail (
                 "HUD hidden: $($hidden.Hidden) after $($hidden.ElapsedMilliseconds) ms")
+            if ($stopTargetActive -and $hidden.ForegroundLost) {
+                Add-Limitation 'The test-owned editor lost the foreground while the provider was running; the harness reasserted it and cancelled if it could not be restored, so insertion is unverified.'
+            }
         } else {
             $wavPath = $PhraseWav
             if (-not $wavPath) {
@@ -900,19 +954,27 @@ try {
             $stopForeground = Get-RealDictationForegroundWindow
             $stopTargetActive = Test-RealDictationActiveEditorWindow -Foreground $stopForeground `
                 -EditorHandle $notepadWindow.Handle -TitlePattern $editorTitlePattern
+            # The focus check and the hotkey must be adjacent: recording the
+            # evidence segment first would give another window time to take the
+            # foreground before Return requests transcription.
+            if ($stopTargetActive) {
+                Send-RealDictationKey -Key 'return'
+            } else {
+                Send-RealDictationKey -Key 'escape'
+            }
             Add-Segment -Name 'test-owned editor tab active before requesting transcription' `
                 -Observed $stopTargetActive `
                 -Detail ("foreground is '{0}' (pid {1}); expected this run's unique file '{2}'" -f
                     $(if ($stopForeground) { $stopForeground.Title } else { '<none>' }),
                     $(if ($stopForeground) { $stopForeground.ProcessId } else { 0 }),
                     $editorFileStem)
-            if ($stopTargetActive) {
-                Send-RealDictationKey -Key 'return'
-            } else {
-                Send-RealDictationKey -Key 'escape'
+            if (-not $stopTargetActive) {
                 Add-Limitation 'The test-owned editor tab lost the foreground before transcription was requested; the recording was cancelled so the transcript cannot be inserted into another document.'
             }
-            $hidden = Wait-RealDictationHudHidden -ProcessIds $agentProcessIds -TimeoutSeconds $ResultTimeoutSeconds
+            $holdHandle = if ($stopTargetActive) { $notepadWindow.Handle } else { 0 }
+            $holdPattern = if ($stopTargetActive) { $editorTitlePattern } else { '' }
+            $hidden = Wait-RealDictationHudHidden -ProcessIds $agentProcessIds -TimeoutSeconds $ResultTimeoutSeconds `
+                -HoldForegroundHandle $holdHandle -HoldForegroundTitlePattern $holdPattern
             $stopSegmentName = if ($stopTargetActive) {
                 'dictation stopped and provider finished'
             } else {
@@ -920,6 +982,9 @@ try {
             }
             Add-Segment -Name $stopSegmentName -Observed $hidden.Hidden -Detail (
                 "HUD hidden: $($hidden.Hidden) after $($hidden.ElapsedMilliseconds) ms")
+            if ($stopTargetActive -and $hidden.ForegroundLost) {
+                Add-Limitation 'The test-owned editor lost the foreground while the provider was running; the harness reasserted it and cancelled if it could not be restored, so insertion is unverified.'
+            }
             if (-not $hidden.Hidden) {
                 Add-Limitation "The HUD stayed visible for $ResultTimeoutSeconds seconds after stopping; the provider request or insertion never completed."
                 Send-RealDictationKey -Key 'escape'
@@ -985,7 +1050,8 @@ try {
             # Test-RealDictationInsertion strips the marker before matching, so
             # it can never satisfy the expected phrase (for example "real
             # dictation" appears in the marker name).
-            $phraseInserted = [bool]($match.Matched -and $contentOwned)
+            $insertionTargetHeld = -not ($stopTargetActive -and $hidden.ForegroundLost)
+            $phraseInserted = [bool]($match.Matched -and $contentOwned -and $insertionTargetHeld)
             $audioFlags.PhraseMatched = $phraseInserted
             # Publish the editor/transcript text only for a document this run
             # owns. When ownership fails the text may belong to another tab, so

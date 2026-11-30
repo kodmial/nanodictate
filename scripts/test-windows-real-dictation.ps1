@@ -743,7 +743,7 @@ Assert-Equal 'harness never reassigns the expected phrase variable' $phraseReass
 Assert-NotContains 'harness no longer reuses the expected phrase variable name' `
     $harness '$phraseText'
 Assert-Contains 'harness requires marker ownership before crediting insertion' `
-    $harness '$phraseInserted = [bool]($match.Matched -and $contentOwned)'
+    $harness '$phraseInserted = [bool]($match.Matched -and $contentOwned -and $insertionTargetHeld)'
 Assert-Contains 'harness sends a real Double-Alt' $harness 'Send-RealDictationDoubleAlt'
 Assert-Contains 'harness observes the recording HUD phase' $harness 'RecordingObserved'
 Assert-Contains 'harness routes the WAV into the virtual cable' $harness 'Invoke-RealDictationWavPlayback'
@@ -802,6 +802,16 @@ Assert-Contains 'harness rechecks the test tab before requesting transcription' 
     $harness 'test-owned editor tab active before requesting transcription'
 Assert-Contains 'harness cancels instead of transcribing into another editor' `
     $harness 'the recording was cancelled so the transcript cannot be inserted into another document'
+Assert-Equal 'harness holds the test editor in both stop paths' `
+    ([regex]::Matches($harness, [regex]::Escape('-HoldForegroundHandle $holdHandle')).Count) 2
+Assert-Contains 'harness reasserts the test editor during provider completion' `
+    $harness 'Set-RealDictationForegroundWindow -Handle $HoldForegroundHandle'
+Assert-Contains 'harness cancels when the insertion target cannot be restored' `
+    $harness '$cancelSent = $true'
+Assert-NotMatch 'harness records no evidence between the stop focus check and the hotkey' `
+    $harness '(?s)\$stopTargetActive = Test-RealDictationActiveEditorWindow(?:(?!if \(\$stopTargetActive\)).)*?\bAdd-Segment\b'
+Assert-Equal 'harness checks both stop targets immediately before Return' `
+    ([regex]::Matches($harness, "(?s)if \(\`$stopTargetActive\) \{\s*Send-RealDictationKey -Key 'return'").Count) 2
 Assert-Contains 'harness records the activation-time default capture flag' `
     $harness '$audioFlags.DefaultCaptureIsVirtual = $routeReachableAtActivation'
 Assert-Contains 'harness preserves the uninstaller when uninstallation is unconfirmed' `
