@@ -652,20 +652,57 @@ function Invoke-RealDictationGuardedStop {
         Add-Limitation $InactiveLimitation
     }
     $hidden = $null
+    $timedOut = $false
     try {
         $hidden = Wait-RealDictationHudHidden -ProcessIds $AgentProcessIds -TimeoutSeconds $TimeoutSeconds
+        if (-not $hidden.Hidden) {
+            $timedOut = $true
+            # The stop hotkey did not hide the HUD. Request cancellation
+            # explicitly; when a guard was installed it stays active until the
+            # product acknowledges the cancel.
+            Send-RealDictationKey -Key 'escape'
+            $cancelTimeoutSeconds = [Math]::Max(1, [Math]::Min($TimeoutSeconds, 10))
+            $hidden = Wait-RealDictationHudHidden -ProcessIds $AgentProcessIds `
+                -TimeoutSeconds $cancelTimeoutSeconds
+        }
+        if (-not $hidden.Hidden -and $null -ne $guard) {
+            # Cancellation was not acknowledged. Terminate only the agent
+            # processes this run launched, and keep the guard active until
+            # they are gone so a late provider result cannot reach another
+            # document after the hook is removed.
+            foreach ($agentProcessId in $AgentProcessIds) {
+                Stop-Process -Id $agentProcessId -Force -ErrorAction SilentlyContinue
+            }
+            $terminationStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+            $terminationTimeoutSeconds = [Math]::Max(1, [Math]::Min($TimeoutSeconds, 5))
+            while ($terminationStopwatch.Elapsed.TotalSeconds -lt $terminationTimeoutSeconds) {
+                $remaining = @($AgentProcessIds | Where-Object {
+                    $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue)
+                })
+                if ($remaining.Count -eq 0) {
+                    $hidden = [pscustomobject]@{
+                        Hidden = $true
+                        ElapsedMilliseconds = [int]($hidden.ElapsedMilliseconds +
+                            $terminationStopwatch.ElapsedMilliseconds)
+                    }
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            }
+        }
     } finally {
-        if ($null -ne $guard) {
+        if ($null -ne $guard -and ($null -eq $hidden -or [bool]$hidden.Hidden)) {
             $guard.Dispose()
         }
     }
+    $guardRetained = $null -ne $guard -and -not [bool]$hidden.Hidden
     $foregroundLost = $null -ne $guard -and
         ([bool]$guard.ForegroundLost -or [bool]$guard.CancelSent)
     $postStopEditorIsolation = Get-RealDictationEditorIsolation -EditorHandle $EditorHandle `
         -TitlePattern $EditorTitlePattern
     $postStopUnexpectedWindow = Get-RealDictationUnexpectedDesktopWindow `
         -EditorHandle $EditorHandle -AgentProcessIds $AgentProcessIds
-    $insertionTargetHeld = [bool]($requested -and -not $foregroundLost -and
+    $insertionTargetHeld = [bool]($requested -and -not $foregroundLost -and -not $timedOut -and
         $postStopEditorIsolation.Isolated -and $null -eq $postStopUnexpectedWindow)
     if ($requested -and $foregroundLost) {
         Add-Limitation $ForegroundLostLimitation
@@ -689,6 +726,8 @@ function Invoke-RealDictationGuardedStop {
     return [pscustomobject]@{
         Hidden = [bool]$hidden.Hidden
         ElapsedMilliseconds = [int]$hidden.ElapsedMilliseconds
+        TimedOut = [bool]$timedOut
+        GuardRetained = [bool]$guardRetained
         RequestedTranscription = $requested
         ForegroundLost = [bool]$foregroundLost
         InsertionTargetHeld = [bool]$insertionTargetHeld
@@ -1108,17 +1147,24 @@ try {
         }
 
         if (-not $routeReachableAtActivation) {
+            $noRouteStopTimeoutSeconds = [Math]::Min($ResultTimeoutSeconds, 20)
             $stop = Invoke-RealDictationGuardedStop `
                 -AgentProcessIds $agentProcessIds `
                 -EditorHandle $notepadWindow.Handle `
                 -EditorTitlePattern $editorTitlePattern `
                 -EditorFileStem $editorFileStem `
-                -TimeoutSeconds 20 `
+                -TimeoutSeconds $noRouteStopTimeoutSeconds `
                 -SegmentName 'test-owned editor tab active before stopping dictation' `
                 -InactiveLimitation 'The test-owned editor tab lost the foreground before the stop hotkey; the recording was cancelled without requesting transcription.' `
                 -ForegroundLostLimitation 'The test-owned editor lost the foreground while the provider was running; the guard cancelled the pending dictation, so insertion is unverified.'
             Add-Segment -Name 'dictation stopped cleanly' -Observed $stop.Hidden -Detail (
                 "HUD hidden: $($stop.Hidden) after $($stop.ElapsedMilliseconds) ms")
+            if ($stop.TimedOut) {
+                Add-Limitation "The HUD did not hide within $noRouteStopTimeoutSeconds seconds after the stop hotkey; the harness sent Escape while the foreground guard was active, so the recording was cancelled without a verified provider result."
+            }
+            if ($stop.GuardRetained) {
+                Add-Limitation 'The product did not acknowledge cancellation and its launched agent could not be terminated; the foreground guard remained active until process exit.'
+            }
         } else {
             $wavPath = $PhraseWav
             if (-not $wavPath) {
@@ -1164,7 +1210,9 @@ try {
                 -SegmentName 'test-owned editor tab active before requesting transcription' `
                 -InactiveLimitation 'The test-owned editor tab lost the foreground before transcription was requested; the recording was cancelled so the transcript cannot be inserted into another document.' `
                 -ForegroundLostLimitation 'The test-owned editor lost the foreground while the provider was running; the guard cancelled the pending dictation, so insertion is unverified.'
-            $stopSegmentName = if ($stop.RequestedTranscription) {
+            $stopSegmentName = if ($stop.TimedOut) {
+                'recording cancelled after stop timeout'
+            } elseif ($stop.RequestedTranscription) {
                 'dictation stopped and provider finished'
             } else {
                 'recording cancelled without transcription'
@@ -1173,7 +1221,11 @@ try {
                 "HUD hidden: $($stop.Hidden) after $($stop.ElapsedMilliseconds) ms")
             if (-not $stop.Hidden) {
                 Add-Limitation "The HUD stayed visible for $ResultTimeoutSeconds seconds after stopping; the provider request or insertion never completed."
-                Send-RealDictationKey -Key 'escape'
+            } elseif ($stop.TimedOut) {
+                Add-Limitation "The HUD did not hide within $ResultTimeoutSeconds seconds after the stop hotkey; the harness sent Escape while the foreground guard was active, so insertion is unverified."
+            }
+            if ($stop.GuardRetained) {
+                Add-Limitation 'The product did not acknowledge cancellation and its launched agent could not be terminated; the foreground guard remained active until process exit.'
             }
 
             # Re-focus the editor and verify that its active tab still names

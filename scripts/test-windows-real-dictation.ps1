@@ -1299,6 +1299,9 @@ function New-RealDictationForegroundGuard {
     $guard | Add-Member -MemberType ScriptMethod -Name Start -Value { }
     $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
     $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        if ($env:ND_TEST_GUARD_EVENTS) {
+            Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'dispose'
+        }
         if ($env:ND_TEST_GUARD_LOST_AT_COMPLETION) {
             $this.ForegroundLost = $true
             $this.CancelSent = $true
@@ -1341,6 +1344,12 @@ function Send-RealDictationDoubleAlt {
 }
 function Send-RealDictationKey {
     param([string]$Key)
+    if ($env:ND_TEST_GUARD_EVENTS -and $Key -eq 'escape') {
+        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'escape'
+    }
+    if ($env:ND_TEST_HUD_IGNORE_RETURN -and $Key -eq 'return') {
+        return
+    }
     if ($Key -in @('return', 'escape')) {
         $script:RealDictationTestActivation = $false
     }
@@ -1507,6 +1516,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_AUDIO_ROUTE = $env:ND_TEST_AUDIO_ROUTE
         ND_TEST_GUARD_LOST_AT_COMPLETION = $env:ND_TEST_GUARD_LOST_AT_COMPLETION
         ND_TEST_EDITOR_PHRASE = $env:ND_TEST_EDITOR_PHRASE
+        ND_TEST_HUD_IGNORE_RETURN = $env:ND_TEST_HUD_IGNORE_RETURN
+        ND_TEST_GUARD_EVENTS = $env:ND_TEST_GUARD_EVENTS
     }
     try {
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
@@ -1514,6 +1525,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_AUDIO_ROUTE = ''
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
         $env:ND_TEST_EDITOR_PHRASE = ''
+        $env:ND_TEST_HUD_IGNORE_RETURN = ''
+        $env:ND_TEST_GUARD_EVENTS = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -2086,9 +2099,92 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                 }
             }
         }
+
+        # If the stop hotkey does not hide the HUD, the harness must request
+        # cancellation while the foreground guard is still active, then dispose
+        # the guard only after the product acknowledges the cancel. Exercise
+        # both the playback and no-route stop paths and prove that a timed-out
+        # stop cannot credit an insertion.
+        $stopTimeoutScenarios = @(
+            @{ Name = 'playback stop timeout'; AudioRoute = 'virtual'; ExpectInsertion = $true }
+            @{ Name = 'no-route stop timeout'; AudioRoute = ''; ExpectInsertion = $false }
+        )
+        foreach ($scenario in $stopTimeoutScenarios) {
+            $timeoutRoot = Join-Path $failureRoot ('stop-timeout-' + [guid]::NewGuid().ToString('N'))
+            $timeoutAppData = Join-Path $timeoutRoot 'appdata'
+            $timeoutLocalAppData = Join-Path $timeoutRoot 'localappdata'
+            $timeoutTemp = Join-Path $timeoutRoot 'temp'
+            $timeoutEvidence = Join-Path $timeoutRoot 'evidence'
+            $timeoutLogs = Join-Path $timeoutRoot 'logs'
+            New-Item -ItemType Directory -Force -Path `
+                $timeoutAppData, $timeoutLocalAppData, $timeoutTemp, `
+                $timeoutEvidence, $timeoutLogs | Out-Null
+            $env:APPDATA = $timeoutAppData
+            $env:LOCALAPPDATA = $timeoutLocalAppData
+            $env:RUNNER_TEMP = $timeoutTemp
+            $env:TMPDIR = $timeoutTemp
+            $env:TMP = $timeoutTemp
+            $env:TEMP = $timeoutTemp
+            $env:ND_TEST_INSTALLER_CONFIG = Join-Path $timeoutAppData 'NanoDictate\config.toml'
+            $env:ND_TEST_INSTALLER_MARKER = ''
+            $env:ND_TEST_INSTALLER_PARTIAL = ''
+            $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+            $env:ND_TEST_INSTALLER_SUCCESS = '1'
+            $env:ND_TEST_AUDIO_PROBE_MODE = ''
+            $env:ND_TEST_AUDIO_ROUTE = $scenario.AudioRoute
+            $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
+            $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+            $env:ND_TEST_EDITOR_TABS = ''
+            $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+            $env:ND_TEST_EDITOR_PHRASE = 'two words'
+            $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+            $env:ND_TEST_HUD_IGNORE_RETURN = '1'
+            $guardEventsPath = Join-Path $timeoutRoot 'guard-events.log'
+            $env:ND_TEST_GUARD_EVENTS = $guardEventsPath
+            & $pwshPath -NoProfile -File $harnessCopy `
+                -Source candidate -InstallerPath $fakeInstaller `
+                -PhraseText 'two words' -EvidenceDirectory $timeoutEvidence `
+                -LogDirectory $timeoutLogs -ResultTimeoutSeconds 5 `
+                *> (Join-Path $timeoutRoot 'harness.log')
+            $timeoutExitCode = $LASTEXITCODE
+            $env:ND_TEST_HUD_IGNORE_RETURN = ''
+            $env:ND_TEST_GUARD_EVENTS = ''
+            Assert-Equal "$($scenario.Name): harness reports partial verification" `
+                $timeoutExitCode 2
+            $guardEvents = if (Test-Path -LiteralPath $guardEventsPath -PathType Leaf) {
+                @(Get-Content -LiteralPath $guardEventsPath)
+            } else {
+                @()
+            }
+            $escapeIndex = [Array]::IndexOf($guardEvents, 'escape')
+            $disposeIndex = [Array]::IndexOf($guardEvents, 'dispose')
+            Assert-True "$($scenario.Name): cancellation is sent before the guard is disposed" `
+                ($escapeIndex -ge 0 -and $disposeIndex -ge 0 -and $escapeIndex -lt $disposeIndex) `
+                "guard events: $($guardEvents -join ', ')"
+            $timeoutEvidencePath = Join-Path $timeoutEvidence 'evidence.json'
+            Assert-True "$($scenario.Name): harness writes evidence" `
+                (Test-Path -LiteralPath $timeoutEvidencePath -PathType Leaf) 'evidence.json is missing'
+            if (Test-Path -LiteralPath $timeoutEvidencePath -PathType Leaf) {
+                $timeoutEvidenceJson = Get-Content -LiteralPath $timeoutEvidencePath -Raw | ConvertFrom-Json
+                Assert-True "$($scenario.Name): evidence records the timed-out cancellation" `
+                    (@($timeoutEvidenceJson.limitations |
+                        Where-Object { $_ -match 'did not hide within 5 seconds' }).Count -eq 1) `
+                    'the evidence does not record the stop-timeout cancellation'
+                if ($scenario.ExpectInsertion) {
+                    $timeoutInserted = @($timeoutEvidenceJson.segments |
+                        Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
+                    Assert-True "$($scenario.Name): the timed-out run does not credit insertion" `
+                        ($timeoutInserted.Count -eq 1 -and -not $timeoutInserted[0].observed) `
+                        'a stop timeout must leave insertion unverified'
+                }
+            }
+        }
         $env:ND_TEST_AUDIO_ROUTE = ''
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
         $env:ND_TEST_EDITOR_PHRASE = ''
+        $env:ND_TEST_HUD_IGNORE_RETURN = ''
+        $env:ND_TEST_GUARD_EVENTS = ''
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
             if ($null -eq $savedEnvironment[$name]) {
