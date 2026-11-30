@@ -1352,17 +1352,22 @@ try {
     # The disposable GitHub-hosted runner cleans up the editor after this job.
     # Local runs intentionally leave the editor untouched rather than risk
     # destroying another tab or unsaved work.
+    $cleanupFailed = $false
     try {
         if ($installedDirectory -and $installationOwned) {
             $null = Stop-NanoDictateProcessesUnderPath -InstallDirectory $installedDirectory -TimeoutSeconds 15
         }
     } catch {
+        $cleanupFailed = $true
         Write-Warning "Could not stop the NanoDictate background agent: $_"
+        Add-Limitation "The qualification could not stop the NanoDictate background agent ($($_.Exception.Message)); launched agent termination was not confirmed."
     }
     # A hidden HUD or a quiet input interval is not proof that insertion and
     # rollback finished, so the guard stays active until every launched agent
     # process is gone. Keeping it through the editor read also prevents a late
     # insertion from being redirected if focus changes after the stop hotkey.
+    # An unconfirmed stop is a cleanup failure: exiting must not look like a
+    # safe run while a launched agent could still deliver pending input.
     $remainingAgents = @($agentProcessIds | Where-Object {
         $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue)
     })
@@ -1376,10 +1381,11 @@ try {
         }
         $script:retainedForegroundGuards.Clear()
     } else {
+        $cleanupFailed = $true
+        Add-Limitation "Launched agent process(es) $($remainingAgents -join ', ') could not be confirmed terminated after the stop request; insertion completion is unconfirmed, so the foreground guard remained active until the harness exited."
         Write-Warning ("The foreground guard remains active because launched agent process(es) {0} could not be confirmed terminated; it is released when the harness exits." -f
             ($remainingAgents -join ', '))
     }
-    $cleanupFailed = $false
     $uninstallConfirmed = $false
     $partialInstallation = $false
     if ($installationOwned -and $installedDirectory) {

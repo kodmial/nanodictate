@@ -883,6 +883,10 @@ Assert-Contains 'harness retains the guard when the HUD wait throws' `
     $harness '$waitError = $_'
 Assert-Match 'harness disposes guards only after stopping the launched agent' `
     $harness '(?s)Stop-NanoDictateProcessesUnderPath -InstallDirectory \$installedDirectory.*?\$remainingAgents = @\(\$agentProcessIds.*?if \(\$remainingAgents\.Count -eq 0\).*?\$guard\.Dispose\(\)'
+Assert-Match 'harness marks an unconfirmed launched-agent stop as a cleanup failure' `
+    $harness '(?s)\$remainingAgents = @\(\$agentProcessIds.*?\} else \{\s+\$cleanupFailed = \$true.*?could not be confirmed terminated'
+Assert-Contains 'harness records a stop-helper failure as cleanup failure' `
+    $harness '$cleanupFailed = $true'
 Assert-Match 'harness keeps insertion credit independent of a quiet interval' `
     $harness '(?s)\$insertionTargetHeld = \[bool\]\(\$requested.*?\$null -eq \$waitError -and\s+\$postStopEditorIsolation\.Isolated'
 Assert-Contains 'harness checks that the editor exposes only the test document' `
@@ -1223,6 +1227,7 @@ $script:RealDictationTestActivation = $false
 $script:RealDictationTestHudWasActivated = $false
 $script:RealDictationTestEditorTitle = 'nanodictate-real-dictation-test.txt'
 $script:RealDictationTestEditorPath = ''
+$script:RealDictationTestAgentId = 8675309
 function Start-Process {
     param([string]$FilePath, $ArgumentList, [switch]$PassThru)
     $candidate = (@($ArgumentList) -join ' ').Trim().Trim('"')
@@ -1234,6 +1239,7 @@ function Start-Process {
 }
 function Get-RealDictationProcessWindow {
     param([int]$ProcessId)
+    $agentId = if ($env:ND_TEST_AGENT_NEVER_EXITS) { $PID } else { $script:RealDictationTestAgentId }
     if ($ProcessId -eq 4242) {
         return [pscustomobject]@{
             Handle = 111; ProcessId = 4242; Visible = $true
@@ -1241,13 +1247,13 @@ function Get-RealDictationProcessWindow {
             Width = 800; Height = 600
         }
     }
-    if ($ProcessId -eq 8675309 -and $env:ND_TEST_HUD_WAIT_THROW -and
+    if ($ProcessId -eq $agentId -and $env:ND_TEST_HUD_WAIT_THROW -and
         $script:RealDictationTestHudWasActivated -and -not $script:RealDictationTestActivation) {
         throw 'simulated HUD observation failure'
     }
-    if ($ProcessId -eq 8675309 -and $script:RealDictationTestActivation) {
+    if ($ProcessId -eq $agentId -and $script:RealDictationTestActivation) {
         return [pscustomobject]@{
-            Handle = 222; ProcessId = 8675309; Visible = $true
+            Handle = 222; ProcessId = $agentId; Visible = $true
             Title = 'NanoDictate'; Width = 220; Height = 178
         }
     }
@@ -1518,10 +1524,19 @@ function Stop-NanoDictateProcessesUnderPath {
     if ($env:ND_TEST_GUARD_EVENTS) {
         Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'agent-stop'
     }
+    if ($env:ND_TEST_AGENT_STOP_FAILS -and
+        (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\NanoDictate\NanoDictate.App.exe'))) {
+        throw 'simulated agent stop failure'
+    }
     return 0
 }
 function Start-NanoDictateBackgroundIfNeeded {
     param([string]$InstallDirectory, [int]$TimeoutSeconds = 30)
+    if ($env:ND_TEST_AGENT_NEVER_EXITS) {
+        # The harness process itself is a real process that remains alive, so
+        # the harness must observe an unconfirmed agent stop.
+        return @([pscustomobject]@{ Id = $PID })
+    }
     return @([pscustomobject]@{ Id = 8675309 })
 }
 Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictateProcessesUnderPath', 'Start-NanoDictateBackgroundIfNeeded'
@@ -1559,6 +1574,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_HUD_WAIT_THROW = $env:ND_TEST_HUD_WAIT_THROW
         ND_TEST_GUARD_INSERTION_ACTIVE = $env:ND_TEST_GUARD_INSERTION_ACTIVE
         ND_TEST_GUARD_RESUME_AFTER_QUIET = $env:ND_TEST_GUARD_RESUME_AFTER_QUIET
+        ND_TEST_AGENT_NEVER_EXITS = $env:ND_TEST_AGENT_NEVER_EXITS
+        ND_TEST_AGENT_STOP_FAILS = $env:ND_TEST_AGENT_STOP_FAILS
     }
     try {
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
@@ -1571,6 +1588,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
+        $env:ND_TEST_AGENT_NEVER_EXITS = ''
+        $env:ND_TEST_AGENT_STOP_FAILS = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -2302,6 +2321,76 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             Fail 'HUD wait failure: harness writes evidence' 'evidence.json is missing'
         }
 
+        # If the launched agent cannot be confirmed terminated, the foreground
+        # guard must stay installed and cleanup must fail instead of exiting as
+        # though the insertion target were safe. The harness process itself is
+        # returned as the agent so the stop helper can fail while a real
+        # process remains alive.
+        $unconfirmedRoot = Join-Path $failureRoot ('agent-unconfirmed-' + [guid]::NewGuid().ToString('N'))
+        $unconfirmedAppData = Join-Path $unconfirmedRoot 'appdata'
+        $unconfirmedLocalAppData = Join-Path $unconfirmedRoot 'localappdata'
+        $unconfirmedTemp = Join-Path $unconfirmedRoot 'temp'
+        $unconfirmedEvidence = Join-Path $unconfirmedRoot 'evidence'
+        $unconfirmedLogs = Join-Path $unconfirmedRoot 'logs'
+        New-Item -ItemType Directory -Force -Path `
+            $unconfirmedAppData, $unconfirmedLocalAppData, $unconfirmedTemp, `
+            $unconfirmedEvidence, $unconfirmedLogs | Out-Null
+        $env:APPDATA = $unconfirmedAppData
+        $env:LOCALAPPDATA = $unconfirmedLocalAppData
+        $env:RUNNER_TEMP = $unconfirmedTemp
+        $env:TMPDIR = $unconfirmedTemp
+        $env:TMP = $unconfirmedTemp
+        $env:TEMP = $unconfirmedTemp
+        $env:ND_TEST_INSTALLER_CONFIG = Join-Path $unconfirmedAppData 'NanoDictate\config.toml'
+        $env:ND_TEST_INSTALLER_MARKER = ''
+        $env:ND_TEST_INSTALLER_PARTIAL = ''
+        $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+        $env:ND_TEST_INSTALLER_SUCCESS = '1'
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
+        $env:ND_TEST_AUDIO_ROUTE = 'virtual'
+        $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+        $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
+        $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+        $env:ND_TEST_EDITOR_TABS = ''
+        $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        $env:ND_TEST_EDITOR_PHRASE = 'two words'
+        $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_HUD_IGNORE_RETURN = ''
+        $env:ND_TEST_HUD_WAIT_THROW = ''
+        $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+        $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
+        $env:ND_TEST_AGENT_NEVER_EXITS = '1'
+        $env:ND_TEST_AGENT_STOP_FAILS = '1'
+        $unconfirmedEventsPath = Join-Path $unconfirmedRoot 'guard-events.log'
+        $env:ND_TEST_GUARD_EVENTS = $unconfirmedEventsPath
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller `
+            -PhraseText 'two words' -EvidenceDirectory $unconfirmedEvidence `
+            -LogDirectory $unconfirmedLogs *> (Join-Path $unconfirmedRoot 'harness.log')
+        $unconfirmedExitCode = $LASTEXITCODE
+        $env:ND_TEST_AGENT_NEVER_EXITS = ''
+        $env:ND_TEST_AGENT_STOP_FAILS = ''
+        $env:ND_TEST_GUARD_EVENTS = ''
+        Assert-Equal 'unconfirmed agent stop: harness fails cleanup' `
+            $unconfirmedExitCode 1
+        $unconfirmedEvents = @(if (Test-Path -LiteralPath $unconfirmedEventsPath -PathType Leaf) {
+            Get-Content -LiteralPath $unconfirmedEventsPath
+        })
+        Assert-True 'unconfirmed agent stop: the guard is never disposed' `
+            ([Array]::IndexOf($unconfirmedEvents, 'guard-create') -ge 0 -and
+                [Array]::IndexOf($unconfirmedEvents, 'dispose') -lt 0) `
+            "guard events: $($unconfirmedEvents -join ', ')"
+        $unconfirmedEvidencePath = Join-Path $unconfirmedEvidence 'evidence.json'
+        if (Test-Path -LiteralPath $unconfirmedEvidencePath -PathType Leaf) {
+            $unconfirmedEvidenceJson = Get-Content -LiteralPath $unconfirmedEvidencePath -Raw | ConvertFrom-Json
+            Assert-True 'unconfirmed agent stop: evidence records the cleanup failure' `
+                (@($unconfirmedEvidenceJson.limitations |
+                    Where-Object { $_ -match 'could not be confirmed terminated' }).Count -eq 1) `
+                'the evidence does not record the unconfirmed agent stop'
+        } else {
+            Fail 'unconfirmed agent stop: harness writes evidence' 'evidence.json is missing'
+        }
+
         # A delayed insertion can start only after the HUD has hidden and the
         # injected-input stream has already been quiet, including before its
         # first event. Simulate that late insertion during the editor read and
@@ -2397,6 +2486,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_HUD_WAIT_THROW = ''
         $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
+        $env:ND_TEST_AGENT_NEVER_EXITS = ''
+        $env:ND_TEST_AGENT_STOP_FAILS = ''
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
             if ($null -eq $savedEnvironment[$name]) {
