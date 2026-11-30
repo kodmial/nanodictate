@@ -179,13 +179,21 @@ the full desktop.
 A full run requires an isolated interactive desktop. Before sending Double-Alt
 the harness enumerates visible top-level windows and refuses to start when any
 application window other than the harness, the test editor, the launched
-product agent or a known shell surface is present. Before requesting
-transcription it repeats that check and cancels the recording if another
-window appeared. An event-driven foreground guard is installed before the
-Return hotkey; it watches foreground and title changes and sends Escape as soon
-as the test document stops owning the foreground, so a provider result cannot
-be inserted into another document during the transcription wait. Close other
-applications or use a dedicated Windows session for a local full run.
+product agent or a known shell surface is present. The test editor itself is
+excluded from that enumeration, so the harness also inspects its UI Automation
+tab structure and refuses to start unless the window has no tab container or
+exposes exactly one tab whose name is this run's unique document; an editor
+with another open tab could receive the provider result and is treated as a
+shared insertion target. The harness repeats the desktop check and the
+single-document check immediately before the Return hotkey, and again after the
+provider completes, so it never reports a verified insertion into a target that
+stopped being isolated. Tab inspection that fails closed is reported as not
+isolated. An event-driven foreground guard is installed before the Return
+hotkey; it watches foreground and title changes and sends Escape as soon as the
+test document stops owning the foreground, so a provider result cannot be
+inserted into another document during the transcription wait. Close other
+applications and close other Notepad tabs, or use a dedicated Windows session,
+for a local full run.
 
 `probe_only` records the session/desktop/audio-endpoint facts without
 installing or launching the product. It reports `NOT VERIFIED / PROBE ONLY` as

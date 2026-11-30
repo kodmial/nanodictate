@@ -561,6 +561,63 @@ function Test-RealDictationActiveEditorWindow {
         [Text.RegularExpressions.RegexOptions]::IgnoreCase)
 }
 
+function Test-RealDictationEditorTabsIsolated {
+    <#
+      Decides whether the editor window exposes only this run's document. A
+      classic single-document Notepad has no UI Automation tab container and is
+      therefore safe. A tabbed window is safe only when it exposes exactly one
+      tab whose name still matches the unique test file; any other tab could
+      receive the provider's SendInput insertion after a focus change.
+    #>
+    param(
+        [AllowNull()]$TabInfo = $null,
+        [Parameter(Mandatory)][string]$TitlePattern
+    )
+
+    if ($null -eq $TabInfo) {
+        return [pscustomobject]@{
+            Isolated = $false
+            Reason = 'the editor window tab structure was not inspected'
+        }
+    }
+    if (-not [bool]$TabInfo.Success) {
+        $reason = [string]$TabInfo.Error
+        if ([string]::IsNullOrWhiteSpace($reason)) {
+            $reason = 'UI Automation failed without an error message'
+        }
+        return [pscustomobject]@{
+            Isolated = $false
+            Reason = "the editor window tab structure could not be inspected: $reason"
+        }
+    }
+    if ([int]$TabInfo.TabContainerCount -eq 0 -and [int]$TabInfo.TabItemCount -eq 0) {
+        return [pscustomobject]@{
+            Isolated = $true
+            Reason = 'the editor window has no tab container'
+        }
+    }
+    if ([int]$TabInfo.TabItemCount -ne 1) {
+        return [pscustomobject]@{
+            Isolated = $false
+            Reason = "the editor window exposes $([int]$TabInfo.TabItemCount) tabs instead of exactly one"
+        }
+    }
+    $names = @($TabInfo.TabNames)
+    $name = if ($names.Count -gt 0) { [string]$names[0] } else { '' }
+    if ([string]::IsNullOrEmpty($name) -or
+        -not [regex]::IsMatch($name, $TitlePattern,
+            [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        return [pscustomobject]@{
+            Isolated = $false
+            Reason = "the editor window's only tab '$name' is not this run's test document"
+        }
+    }
+    return [pscustomobject]@{
+        Isolated = $true
+        Reason = "the editor window exposes exactly one tab for '$name'"
+    }
+}
+
 function Test-RealDictationEditorContentOwned {
     <#
       Confirms read editor text still carries this run's unique marker. A tab
@@ -1223,6 +1280,80 @@ function Get-RealDictationDesktopWindow {
         ForEach-Object { ConvertTo-RealDictationWindow -Window $_ })
 }
 
+function Get-RealDictationEditorTabInfo {
+    <#
+      Inspects the editor window's UI Automation tab structure. The
+      qualification runs on PowerShell 7, whose runtime does not expose the
+      .NET Framework UIAutomation assemblies, so a short Windows PowerShell
+      helper performs the inspection and returns one JSON object.
+    #>
+    param([Parameter(Mandatory)][long]$Handle)
+
+    if (-not (Test-RealDictationPlatform)) {
+        throw 'Editor tab inspection requires Windows.'
+    }
+    if ($Handle -le 0) {
+        throw 'A positive editor window handle is required.'
+    }
+    $helper = Join-Path $PSScriptRoot 'windows-real-dictation-tabs.ps1'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw "Missing real-dictation tab helper: $helper"
+    }
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf)) {
+        throw "Windows PowerShell is required to inspect editor tabs: $windowsPowerShell"
+    }
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $windowsPowerShell
+    foreach ($argument in @(
+            '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
+            '-File', $helper, '-Handle', [string]$Handle)) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) {
+            try {
+                $process.Kill($true)
+            } catch {
+                Write-Verbose "Could not stop the timed-out tab inspector: $($_.Exception.Message)"
+                try {
+                    $process.Kill()
+                } catch {
+                    Write-Verbose "Could not stop the timed-out tab inspector: $($_.Exception.Message)"
+                }
+            }
+            throw 'Inspecting the editor window tabs timed out after 10 seconds.'
+        }
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            throw "Editor tab inspection exited with code $($process.ExitCode): $($stderr.Trim())"
+        }
+        $lines = @($stdout -split "`r?`n" |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($lines.Count -eq 0) {
+            throw 'Editor tab inspection produced no output.'
+        }
+        $info = $lines[$lines.Count - 1] | ConvertFrom-Json -ErrorAction Stop
+        return [pscustomobject]@{
+            Success = [bool]$info.Success
+            TabContainerCount = [int]$info.TabContainerCount
+            TabItemCount = [int]$info.TabItemCount
+            TabNames = @($info.TabNames)
+            Error = [string]$info.Error
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function New-RealDictationForegroundGuard {
     <#
       Creates an event-driven guard that cancels dictation as soon as the test
@@ -1439,6 +1570,7 @@ Export-ModuleMember -Function @(
     'Get-RealDictationVerdict'
     'Test-RealDictationEditorProcessOwned'
     'Test-RealDictationActiveEditorWindow'
+    'Test-RealDictationEditorTabsIsolated'
     'Test-RealDictationEditorContentOwned'
     'Remove-RealDictationEditorMarker'
     'Test-RealDictationInsertion'
@@ -1464,6 +1596,7 @@ Export-ModuleMember -Function @(
     'Get-RealDictationForegroundWindow'
     'Get-RealDictationProcessWindow'
     'Get-RealDictationDesktopWindow'
+    'Get-RealDictationEditorTabInfo'
     'New-RealDictationForegroundGuard'
     'Set-RealDictationForegroundWindow'
     'Get-RealDictationEditorText'

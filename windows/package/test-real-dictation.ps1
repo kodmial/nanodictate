@@ -531,13 +531,46 @@ function Get-RealDictationUnexpectedDesktopWindow {
     return $null
 }
 
+function Get-RealDictationEditorIsolation {
+    <#
+      Returns whether the editor window exposes only this run's document.
+      A tabbed editor could route the provider's SendInput insertion into an
+      unrelated document even while the top-level window handle and title look
+      correct, so the qualification fails closed when the tab structure cannot
+      be inspected.
+    #>
+    param(
+        [Parameter(Mandatory)][long]$EditorHandle,
+        [Parameter(Mandatory)][string]$TitlePattern
+    )
+    try {
+        $tabInfo = Get-RealDictationEditorTabInfo -Handle $EditorHandle
+        $verdict = Test-RealDictationEditorTabsIsolated -TabInfo $tabInfo `
+            -TitlePattern $TitlePattern
+        return [pscustomobject]@{
+            Isolated = [bool]$verdict.Isolated
+            Reason = [string]$verdict.Reason
+            TabInfo = $tabInfo
+        }
+    } catch {
+        return [pscustomobject]@{
+            Isolated = $false
+            Reason = "the editor window tab structure could not be inspected: $($_.Exception.Message)"
+            TabInfo = $null
+        }
+    }
+}
+
 function Invoke-RealDictationGuardedStop {
     <#
-      Stops dictation only when the desktop is isolated and the test editor
-      owns the foreground. The foreground guard is installed before Return and
-      remains active until the HUD hides; any focus or title change cancels
-      the recording immediately so the provider result cannot be delivered to
-      another document.
+      Stops dictation only when the desktop is isolated, the test editor owns
+      the foreground, and the editor window exposes only this run's document.
+      The foreground guard is installed before Return and remains active until
+      the HUD hides; any focus or title change cancels the recording
+      immediately so the provider result cannot be delivered to another
+      document. The desktop and tab structure are checked again immediately
+      before Return, and once more after provider completion, so a shared
+      insertion target is never credited as a successful insertion.
     #>
     param(
         [Parameter(Mandatory)][int[]]$AgentProcessIds,
@@ -555,9 +588,12 @@ function Invoke-RealDictationGuardedStop {
     $unexpectedWindow = Get-RealDictationUnexpectedDesktopWindow -EditorHandle $EditorHandle `
         -AgentProcessIds $AgentProcessIds
     $desktopIsolated = $null -eq $unexpectedWindow
+    $editorIsolation = Get-RealDictationEditorIsolation -EditorHandle $EditorHandle `
+        -TitlePattern $EditorTitlePattern
+    $editorIsolated = [bool]$editorIsolation.Isolated
     $guard = $null
     $guardError = $null
-    if ($targetActive -and $desktopIsolated) {
+    if ($targetActive -and $desktopIsolated -and $editorIsolated) {
         try {
             $guard = New-RealDictationForegroundGuard -Handle $EditorHandle `
                 -TitlePattern $EditorTitlePattern
@@ -567,7 +603,22 @@ function Invoke-RealDictationGuardedStop {
             if (-not $guard.CheckNow()) {
                 $targetActive = $false
             } else {
-                Send-RealDictationKey -Key 'return'
+                # Recheck both insertion-target conditions immediately before
+                # Return. The guard is already active during these checks, so
+                # a focus change during the inspection still cancels the
+                # recording asynchronously.
+                $unexpectedWindow = Get-RealDictationUnexpectedDesktopWindow `
+                    -EditorHandle $EditorHandle -AgentProcessIds $AgentProcessIds
+                $desktopIsolated = $null -eq $unexpectedWindow
+                $editorIsolation = Get-RealDictationEditorIsolation `
+                    -EditorHandle $EditorHandle -TitlePattern $EditorTitlePattern
+                $editorIsolated = [bool]$editorIsolation.Isolated
+                if ($desktopIsolated -and $editorIsolated) {
+                    Send-RealDictationKey -Key 'return'
+                } else {
+                    $targetActive = $false
+                    Send-RealDictationKey -Key 'escape'
+                }
             }
         } catch {
             $guardError = $_
@@ -577,15 +628,18 @@ function Invoke-RealDictationGuardedStop {
     } else {
         Send-RealDictationKey -Key 'escape'
     }
-    $requested = [bool]($targetActive -and $desktopIsolated -and $null -eq $guardError)
+    $requested = [bool]($targetActive -and $desktopIsolated -and $editorIsolated -and
+        $null -eq $guardError)
     Add-Segment -Name $SegmentName -Observed $requested -Detail (
-        "foreground is '{0}' (pid {1}); expected this run's unique file '{2}'" -f
+        "foreground is '{0}' (pid {1}); expected this run's unique file '{2}'; editor isolation: {3}" -f
             $(if ($foreground) { $foreground.Title } else { '<none>' }),
             $(if ($foreground) { $foreground.ProcessId } else { 0 }),
-            $EditorFileStem)
+            $EditorFileStem, $editorIsolation.Reason)
     if (-not $desktopIsolated) {
         Add-Limitation ("Another application window '{0}' (pid {1}, class '{2}') was visible before the stop hotkey; the recording was cancelled without requesting transcription because the desktop is not isolated." -f
             $unexpectedWindow.Title, $unexpectedWindow.ProcessId, $unexpectedWindow.ClassName)
+    } elseif (-not $editorIsolated) {
+        Add-Limitation ("The test editor window is not a single-document insertion target ($($editorIsolation.Reason)); the recording was cancelled without requesting transcription because another tab could receive the provider result.")
     } elseif ($null -ne $guardError) {
         Add-Limitation "The foreground guard could not be installed ($($guardError.Exception.Message)); the recording was cancelled without requesting transcription."
     } elseif (-not $targetActive) {
@@ -601,14 +655,37 @@ function Invoke-RealDictationGuardedStop {
     }
     $foregroundLost = $null -ne $guard -and
         ([bool]$guard.ForegroundLost -or [bool]$guard.CancelSent)
+    $postStopEditorIsolation = Get-RealDictationEditorIsolation -EditorHandle $EditorHandle `
+        -TitlePattern $EditorTitlePattern
+    $postStopUnexpectedWindow = Get-RealDictationUnexpectedDesktopWindow `
+        -EditorHandle $EditorHandle -AgentProcessIds $AgentProcessIds
+    $insertionTargetHeld = [bool]($requested -and -not $foregroundLost -and
+        $postStopEditorIsolation.Isolated -and $null -eq $postStopUnexpectedWindow)
     if ($requested -and $foregroundLost) {
         Add-Limitation $ForegroundLostLimitation
+    }
+    if ($requested -and -not $postStopEditorIsolation.Isolated) {
+        Add-Limitation ("The test editor window did not remain a single-document insertion target through provider completion ($($postStopEditorIsolation.Reason)); insertion is unverified.")
+    }
+    if ($requested -and $null -ne $postStopUnexpectedWindow) {
+        Add-Limitation ("Another application window '{0}' (pid {1}, class '{2}') was visible after provider completion; insertion is unverified." -f
+            $postStopUnexpectedWindow.Title, $postStopUnexpectedWindow.ProcessId, $postStopUnexpectedWindow.ClassName)
+    }
+    if ($requested) {
+        Add-Segment -Name 'insertion target held through provider completion' `
+            -Observed $insertionTargetHeld `
+            -Detail ("foreground lost: {0}; editor after completion: {1}; other application window after completion: {2}" -f
+                $foregroundLost, $postStopEditorIsolation.Reason,
+                $(if ($null -eq $postStopUnexpectedWindow) { '<none>' } else {
+                    "'$($postStopUnexpectedWindow.Title)' (pid $($postStopUnexpectedWindow.ProcessId), class $($postStopUnexpectedWindow.ClassName))"
+                }))
     }
     return [pscustomobject]@{
         Hidden = [bool]$hidden.Hidden
         ElapsedMilliseconds = [int]$hidden.ElapsedMilliseconds
         RequestedTranscription = $requested
         ForegroundLost = [bool]$foregroundLost
+        InsertionTargetHeld = [bool]$insertionTargetHeld
     }
 }
 
@@ -872,6 +949,18 @@ try {
         throw "Refusing to activate dictation on a shared desktop: visible window '$($unexpectedActivationWindow.Title)' (pid $($unexpectedActivationWindow.ProcessId), class '$($unexpectedActivationWindow.ClassName)') could receive the transcript. Close other applications or run the qualification in a dedicated Windows session."
     }
 
+    # The top-level editor window can host several documents as tabs. Excluding
+    # that window from the desktop check is only safe while it exposes exactly
+    # this run's document; another tab would be an unrelated insertion target.
+    $activationEditorIsolation = Get-RealDictationEditorIsolation `
+        -EditorHandle $notepadWindow.Handle -TitlePattern $editorTitlePattern
+    Add-Segment -Name 'single-document editor before activation' `
+        -Observed ([bool]$activationEditorIsolation.Isolated) `
+        -Detail $activationEditorIsolation.Reason
+    if (-not $activationEditorIsolation.Isolated) {
+        throw "Refusing to activate dictation in a multi-document editor: $($activationEditorIsolation.Reason)"
+    }
+
     $hudBaseline = @(Get-RealDictationHudBaseline -ProcessIds $agentProcessIds)
     Add-Segment -Name 'HUD hidden before activation' -Observed ($hudBaseline.Count -eq 0) -Detail $(
         if ($hudBaseline.Count -eq 0) {
@@ -912,6 +1001,20 @@ try {
         -EditorHandle $notepadWindow.Handle -TitlePattern $editorTitlePattern
     if (-not $activationStillReady) {
         throw 'Refusing to send Double-Alt: the foreground handle/title is no longer this run''s test editor.'
+    }
+    $activationEditorIsolation = Get-RealDictationEditorIsolation `
+        -EditorHandle $notepadWindow.Handle -TitlePattern $editorTitlePattern
+    $activationUnexpectedWindow = Get-RealDictationUnexpectedDesktopWindow `
+        -EditorHandle $notepadWindow.Handle -AgentProcessIds $agentProcessIds
+    if (-not $activationEditorIsolation.Isolated -or
+        $null -ne $activationUnexpectedWindow) {
+        throw ("Refusing to send Double-Alt: the insertion target changed ({0}; {1})." -f
+            $activationEditorIsolation.Reason,
+            $(if ($null -eq $activationUnexpectedWindow) {
+                'no other application window is visible'
+            } else {
+                "another window '$($activationUnexpectedWindow.Title)' (pid $($activationUnexpectedWindow.ProcessId)) appeared"
+            }))
     }
     Send-RealDictationDoubleAlt -GapMilliseconds 90
     # Only record delivery after SendInput actually succeeded; a thrown
@@ -1127,7 +1230,7 @@ try {
             # Test-RealDictationInsertion strips the marker before matching, so
             # it can never satisfy the expected phrase (for example "real
             # dictation" appears in the marker name).
-            $insertionTargetHeld = [bool]($stop.RequestedTranscription -and -not $stop.ForegroundLost)
+            $insertionTargetHeld = [bool]$stop.InsertionTargetHeld
             $phraseInserted = [bool]($match.Matched -and $contentOwned -and $insertionTargetHeld)
             $audioFlags.PhraseMatched = $phraseInserted
             # Publish the editor/transcript text only for a document this run

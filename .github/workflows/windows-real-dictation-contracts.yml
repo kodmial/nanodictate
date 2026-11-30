@@ -17,6 +17,7 @@ on:
       - 'scripts/test-windows-real-dictation.ps1'
       - 'scripts/windows-real-dictation.psm1'
       - 'scripts/windows-real-dictation-interop.cs'
+      - 'scripts/windows-real-dictation-tabs.ps1'
       - 'windows/package/test-real-dictation.ps1'
       - 'windows/VALIDATION.md'
   push:
@@ -28,6 +29,7 @@ on:
       - 'scripts/test-windows-real-dictation.ps1'
       - 'scripts/windows-real-dictation.psm1'
       - 'scripts/windows-real-dictation-interop.cs'
+      - 'scripts/windows-real-dictation-tabs.ps1'
       - 'windows/package/test-real-dictation.ps1'
       - 'windows/VALIDATION.md'
   workflow_dispatch:

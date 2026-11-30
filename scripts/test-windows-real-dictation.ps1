@@ -270,6 +270,57 @@ Assert-True 'a missing foreground window is not treated as the test editor' `
     'a missing foreground window cannot verify the test tab'
 
 # ---------------------------------------------------------------------------
+# Editor tab isolation
+# ---------------------------------------------------------------------------
+$classicEditorTabs = [pscustomobject]@{
+    Success = $true; TabContainerCount = 0; TabItemCount = 0; TabNames = @(); Error = $null
+}
+Assert-True 'a classic editor with no tab container is a single-document target' `
+    ((Test-RealDictationEditorTabsIsolated -TabInfo $classicEditorTabs `
+        -TitlePattern $activeEditorTitlePattern).Isolated) `
+    'a single-document editor must be accepted'
+$singleTestTab = [pscustomobject]@{
+    Success = $true; TabContainerCount = 1; TabItemCount = 1
+    TabNames = @('nanodictate-real-dictation-abc123.txt'); Error = $null
+}
+Assert-True 'a tabbed editor with only the test tab is a single-document target' `
+    ((Test-RealDictationEditorTabsIsolated -TabInfo $singleTestTab `
+        -TitlePattern $activeEditorTitlePattern).Isolated) `
+    'the test tab must be accepted as the only tab'
+$unrelatedSingleTab = [pscustomobject]@{
+    Success = $true; TabContainerCount = 1; TabItemCount = 1
+    TabNames = @('unrelated.txt'); Error = $null
+}
+Assert-True 'a tabbed editor whose only tab is unrelated is rejected' `
+    (-not (Test-RealDictationEditorTabsIsolated -TabInfo $unrelatedSingleTab `
+        -TitlePattern $activeEditorTitlePattern).Isolated) `
+    'an unrelated document must not be treated as the test target'
+$multiTabEditor = [pscustomobject]@{
+    Success = $true; TabContainerCount = 1; TabItemCount = 2
+    TabNames = @('nanodictate-real-dictation-abc123.txt', 'unrelated.txt'); Error = $null
+}
+Assert-True 'a tabbed editor with an unrelated tab is rejected' `
+    (-not (Test-RealDictationEditorTabsIsolated -TabInfo $multiTabEditor `
+        -TitlePattern $activeEditorTitlePattern).Isolated) `
+    'another tab could receive the provider insertion'
+$tabItemsWithoutContainer = [pscustomobject]@{
+    Success = $true; TabContainerCount = 0; TabItemCount = 1
+    TabNames = @('unrelated.txt'); Error = $null
+}
+Assert-True 'tab items without a tab container still require the test document' `
+    (-not (Test-RealDictationEditorTabsIsolated -TabInfo $tabItemsWithoutContainer `
+        -TitlePattern $activeEditorTitlePattern).Isolated) `
+    'an exposed unrelated tab must never be treated as a single-document editor'
+$uninspectedEditorTabs = [pscustomobject]@{
+    Success = $false; TabContainerCount = -1; TabItemCount = -1
+    TabNames = @(); Error = 'simulated UI Automation failure'
+}
+Assert-True 'an uninspected tab structure fails closed' `
+    (-not (Test-RealDictationEditorTabsIsolated -TabInfo $uninspectedEditorTabs `
+        -TitlePattern $activeEditorTitlePattern).Isolated) `
+    'UI Automation failure must not be treated as isolation'
+
+# ---------------------------------------------------------------------------
 # Editor content ownership
 # ---------------------------------------------------------------------------
 $editorMarker = 'nanodictate-real-dictation-marker-abc123'
@@ -821,7 +872,17 @@ Assert-Contains 'harness fails closed when the foreground guard cannot be instal
 Assert-NotContains 'harness no longer polls foreground ownership in the HUD wait' `
     $harness 'HoldForegroundHandle'
 Assert-Contains 'harness requires the guarded stop to have requested transcription' `
-    $harness '$insertionTargetHeld = [bool]($stop.RequestedTranscription -and -not $stop.ForegroundLost)'
+    $harness '$insertionTargetHeld = [bool]$stop.InsertionTargetHeld'
+Assert-Contains 'harness checks that the editor exposes only the test document' `
+    $harness 'single-document editor before activation'
+Assert-Contains 'harness refuses to activate dictation in a multi-document editor' `
+    $harness 'Refusing to activate dictation in a multi-document editor'
+Assert-Contains 'harness rechecks editor isolation immediately before Return' `
+    $harness '$editorIsolation = Get-RealDictationEditorIsolation'
+Assert-Contains 'harness rechecks the insertion target through provider completion' `
+    $harness 'insertion target held through provider completion'
+Assert-Contains 'harness withholds credit when the editor stops being single-document' `
+    $harness 'did not remain a single-document insertion target through provider completion'
 Assert-Contains 'harness records the activation-time default capture flag' `
     $harness '$audioFlags.DefaultCaptureIsVirtual = $routeReachableAtActivation'
 Assert-Contains 'harness preserves the uninstaller when uninstallation is unconfirmed' `
@@ -1194,6 +1255,21 @@ function Get-RealDictationDesktopWindow {
     }
     return $windows
 }
+function Get-RealDictationEditorTabInfo {
+    param([long]$Handle)
+    if ($env:ND_TEST_EDITOR_TABS -eq 'shared') {
+        return [pscustomobject]@{
+            Success = $true; TabContainerCount = 1; TabItemCount = 2
+            TabNames = @($script:RealDictationTestEditorTitle, 'unrelated.txt')
+            Error = $null
+        }
+    }
+    return [pscustomobject]@{
+        Success = $true; TabContainerCount = 1; TabItemCount = 1
+        TabNames = @($script:RealDictationTestEditorTitle)
+        Error = $null
+    }
+}
 function New-RealDictationForegroundGuard {
     param([long]$Handle, [string]$TitlePattern)
     $guard = [pscustomobject]@{
@@ -1357,10 +1433,12 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_REGISTERED_INSTALL_LOCATION = $env:ND_TEST_REGISTERED_INSTALL_LOCATION
         ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER
         ND_TEST_EXTRA_DESKTOP_WINDOW = $env:ND_TEST_EXTRA_DESKTOP_WINDOW
+        ND_TEST_EDITOR_TABS = $env:ND_TEST_EDITOR_TABS
         ND_TEST_STARTUP_ENTRY_MODE = $env:ND_TEST_STARTUP_ENTRY_MODE
     }
     try {
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+        $env:ND_TEST_EDITOR_TABS = ''
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -1716,6 +1794,61 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                 'the failure segment does not describe the shared desktop'
         }
 
+        # An editor window with another tab is not a single-document insertion
+        # target even when its active tab and top-level handle still match the
+        # unique test file. Refuse to start recording instead of risking the
+        # provider result in the unrelated tab.
+        $tabbedRoot = Join-Path $failureRoot ('tabbed-editor-' + [guid]::NewGuid().ToString('N'))
+        $tabbedAppData = Join-Path $tabbedRoot 'appdata'
+        $tabbedLocalAppData = Join-Path $tabbedRoot 'localappdata'
+        $tabbedTemp = Join-Path $tabbedRoot 'temp'
+        $tabbedEvidence = Join-Path $tabbedRoot 'evidence'
+        $tabbedLogs = Join-Path $tabbedRoot 'logs'
+        New-Item -ItemType Directory -Force -Path `
+            $tabbedAppData, $tabbedLocalAppData, $tabbedTemp, `
+            $tabbedEvidence, $tabbedLogs | Out-Null
+        $env:APPDATA = $tabbedAppData
+        $env:LOCALAPPDATA = $tabbedLocalAppData
+        $env:RUNNER_TEMP = $tabbedTemp
+        $env:TMPDIR = $tabbedTemp
+        $env:TMP = $tabbedTemp
+        $env:TEMP = $tabbedTemp
+        $env:ND_TEST_INSTALLER_CONFIG = Join-Path $tabbedAppData 'NanoDictate\config.toml'
+        $env:ND_TEST_INSTALLER_MARKER = ''
+        $env:ND_TEST_INSTALLER_PARTIAL = ''
+        $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+        $env:ND_TEST_INSTALLER_SUCCESS = '1'
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
+        $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+        $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
+        $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+        $env:ND_TEST_EDITOR_TABS = 'shared'
+        $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller `
+            -PhraseText 'two words' -EvidenceDirectory $tabbedEvidence `
+            -LogDirectory $tabbedLogs *> (Join-Path $tabbedRoot 'harness.log')
+        $tabbedExitCode = $LASTEXITCODE
+        $env:ND_TEST_EDITOR_TABS = ''
+        Assert-Equal 'tabbed editor: harness refuses to activate dictation' $tabbedExitCode 1
+        $tabbedEvidencePath = Join-Path $tabbedEvidence 'evidence.json'
+        Assert-True 'tabbed editor: harness writes evidence after refusing' `
+            (Test-Path -LiteralPath $tabbedEvidencePath -PathType Leaf) 'evidence.json is missing'
+        if (Test-Path -LiteralPath $tabbedEvidencePath -PathType Leaf) {
+            $tabbedEvidenceJson = Get-Content -LiteralPath $tabbedEvidencePath -Raw | ConvertFrom-Json
+            $tabbedSegments = @($tabbedEvidenceJson.segments |
+                Where-Object { $_.name -eq 'single-document editor before activation' })
+            Assert-True 'tabbed editor: evidence records the failed single-document check' `
+                ($tabbedSegments.Count -eq 1 -and -not $tabbedSegments[0].observed) `
+                'the single-document editor segment is missing or did not fail'
+            $tabbedFatal = @($tabbedEvidenceJson.segments |
+                Where-Object { $_.name -eq 'qualification harness' })
+            Assert-True 'tabbed editor: evidence names the multi-document refusal' `
+                ($tabbedFatal.Count -eq 1 -and
+                    $tabbedFatal[0].detail -match 'Refusing to activate dictation in a multi-document editor') `
+                'the failure segment does not describe the multi-document editor'
+        }
+
         # An audio probe outcome must not abort the GUI leg. Run the real
         # harness once with an MMDevice probe exception and once with a
         # successful probe that finds no endpoint. Both runs must still install,
@@ -1879,8 +2012,26 @@ Assert-NotContains 'module no longer swallows uninstall registration read errors
     $module 'Get-ItemProperty -LiteralPath $keyPath -ErrorAction SilentlyContinue'
 Assert-Contains 'module exposes desktop-window enumeration for isolation checks' `
     $module 'function Get-RealDictationDesktopWindow'
+Assert-Contains 'module inspects editor tabs before transcription' `
+    $module 'function Get-RealDictationEditorTabInfo'
+Assert-Contains 'module classifies a single-document editor as isolated' `
+    $module 'function Test-RealDictationEditorTabsIsolated'
 Assert-Contains 'module exposes the event-driven foreground guard' `
     $module 'function New-RealDictationForegroundGuard'
+$tabHelper = Read-Text 'scripts/windows-real-dictation-tabs.ps1'
+Assert-Contains 'tab helper inspects the editor window through UI Automation' `
+    $tabHelper 'AutomationElement]::FromHandle'
+Assert-Contains 'tab helper reports tab containers and tab items' `
+    $tabHelper 'TabContainerCount'
+Assert-Contains 'tab helper fails closed when UI Automation cannot inspect the window' `
+    $tabHelper 'Success = $false'
+$tabHelperTokens = $null
+$tabHelperParseErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $repoRoot 'scripts/windows-real-dictation-tabs.ps1'),
+    [ref]$tabHelperTokens, [ref]$tabHelperParseErrors)
+Assert-True 'tab helper parses without syntax errors' ($tabHelperParseErrors.Count -eq 0) `
+    ($tabHelperParseErrors -join '; ')
 
 $interop = Read-Text 'scripts/windows-real-dictation-interop.cs'
 Assert-Contains 'interop injects real keyboard input' $interop 'SendInput(1, new[] { input }'
