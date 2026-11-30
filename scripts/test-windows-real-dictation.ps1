@@ -841,7 +841,8 @@ Assert-True 'startup entry lookup treats a missing key as a confirmed absence' `
 if (Test-RealDictationPlatform) {
     # Exercise the real helper against the real registry so a value read
     # failure cannot be mistaken for a confirmed absence.
-    $startupTestKey = 'HKCU:\Software\NanoDictateQualificationTest-' + [guid]::NewGuid().ToString('N')
+    $startupTestKeyName = 'NanoDictateQualificationTest-' + [guid]::NewGuid().ToString('N')
+    $startupTestKey = 'HKCU:\Software\' + $startupTestKeyName
     New-Item -Path $startupTestKey -Force | Out-Null
     try {
         $absentValueEntry = Get-RealDictationStartupEntry -KeyPath $startupTestKey -ValueName 'NanoDictate'
@@ -858,21 +859,32 @@ if (Test-RealDictationPlatform) {
                 $existingValueEntry.Command -eq $expectedStartupCommand) `
             'an existing startup value must be reported with its command'
 
-        $startupTestAcl = Get-Acl -Path $startupTestKey
+        # Keep an open handle with ChangePermissions so the original ACL can be
+        # restored after denying QueryValues. Set-Acl reopens the key, which
+        # fails once the current user can no longer query it.
+        $startupTestKeyHandle = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
+            'Software\' + $startupTestKeyName,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor
+                [System.Security.AccessControl.RegistryRights]::ChangePermissions)
+        $startupTestAcl = $startupTestKeyHandle.GetAccessControl(
+            [System.Security.AccessControl.AccessControlSections]::Access)
         $startupDenyRule = [System.Security.AccessControl.RegistryAccessRule]::new(
             [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
             [System.Security.AccessControl.RegistryRights]::QueryValues,
             [System.Security.AccessControl.AccessControlType]::Deny)
-        $startupTestAcl.AddAccessRule($startupDenyRule)
-        Set-Acl -Path $startupTestKey -AclObject $startupTestAcl
+        $deniedStartupTestAcl = $startupTestKeyHandle.GetAccessControl(
+            [System.Security.AccessControl.AccessControlSections]::Access)
+        $deniedStartupTestAcl.AddAccessRule($startupDenyRule)
+        $startupTestKeyHandle.SetAccessControl($deniedStartupTestAcl)
         try {
             $unreadableValueEntry = Get-RealDictationStartupEntry -KeyPath $startupTestKey -ValueName 'NanoDictate'
             Assert-True 'startup entry lookup reports a registry read failure instead of an absence' `
                 ([bool]$unreadableValueEntry.Error -and -not $unreadableValueEntry.EntryExists) `
                 'a registry read failure must not be reported as a confirmed absence'
         } finally {
-            $startupTestAcl.RemoveAccessRuleSpecific($startupDenyRule)
-            Set-Acl -Path $startupTestKey -AclObject $startupTestAcl
+            $startupTestKeyHandle.SetAccessControl($startupTestAcl)
+            $startupTestKeyHandle.Dispose()
         }
     } finally {
         Remove-Item -LiteralPath $startupTestKey -Recurse -Force -ErrorAction SilentlyContinue
