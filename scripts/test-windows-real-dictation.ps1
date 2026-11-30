@@ -802,16 +802,26 @@ Assert-Contains 'harness rechecks the test tab before requesting transcription' 
     $harness 'test-owned editor tab active before requesting transcription'
 Assert-Contains 'harness cancels instead of transcribing into another editor' `
     $harness 'the recording was cancelled so the transcript cannot be inserted into another document'
-Assert-Equal 'harness holds the test editor in both stop paths' `
-    ([regex]::Matches($harness, [regex]::Escape('-HoldForegroundHandle $holdHandle')).Count) 2
-Assert-Contains 'harness reasserts the test editor during provider completion' `
-    $harness 'Set-RealDictationForegroundWindow -Handle $HoldForegroundHandle'
-Assert-Contains 'harness cancels when the insertion target cannot be restored' `
-    $harness '$cancelSent = $true'
-Assert-NotMatch 'harness records no evidence between the stop focus check and the hotkey' `
-    $harness '(?s)\$stopTargetActive = Test-RealDictationActiveEditorWindow(?:(?!if \(\$stopTargetActive\)).)*?\bAdd-Segment\b'
-Assert-Equal 'harness checks both stop targets immediately before Return' `
-    ([regex]::Matches($harness, "(?s)if \(\`$stopTargetActive\) \{\s*Send-RealDictationKey -Key 'return'").Count) 2
+Assert-Contains 'harness requires an isolated desktop before activation' `
+    $harness 'isolated desktop before activation'
+Assert-Contains 'harness refuses a shared desktop before recording' `
+    $harness 'Refusing to activate dictation on a shared desktop'
+Assert-Contains 'harness enumerates every visible desktop window for isolation' `
+    $harness 'Get-RealDictationDesktopWindow'
+Assert-Equal 'harness uses the guarded stop in both stop paths' `
+    ([regex]::Matches($harness, [regex]::Escape('Invoke-RealDictationGuardedStop `')).Count) 2
+Assert-Contains 'harness installs an event-driven foreground guard before Return' `
+    $harness 'New-RealDictationForegroundGuard'
+Assert-Match 'harness checks the guard before sending Return' `
+    $harness '(?s)\$guard\.Start\(\).*?if \(-not \$guard\.CheckNow\(\)\).*?Send-RealDictationKey -Key ''return'''
+Assert-Contains 'harness cancels when the foreground guard reports a loss' `
+    $harness '$guard.CancelSent'
+Assert-Contains 'harness fails closed when the foreground guard cannot be installed' `
+    $harness 'The foreground guard could not be installed'
+Assert-NotContains 'harness no longer polls foreground ownership in the HUD wait' `
+    $harness 'HoldForegroundHandle'
+Assert-Contains 'harness requires the guarded stop to have requested transcription' `
+    $harness '$insertionTargetHeld = [bool]($stop.RequestedTranscription -and -not $stop.ForegroundLost)'
 Assert-Contains 'harness records the activation-time default capture flag' `
     $harness '$audioFlags.DefaultCaptureIsVirtual = $routeReachableAtActivation'
 Assert-Contains 'harness preserves the uninstaller when uninstallation is unconfirmed' `
@@ -1155,6 +1165,31 @@ function Get-RealDictationForegroundWindow {
         Handle = 111; ProcessId = 4242
         Title = "$script:RealDictationTestEditorTitle - Notepad"
     }
+}
+function Get-RealDictationDesktopWindow {
+    return @(
+        [pscustomobject]@{
+            Handle = 111; ProcessId = 4242; Visible = $true
+            Title = "$script:RealDictationTestEditorTitle - Notepad"
+            ClassName = 'Notepad'; Width = 800; Height = 600
+        },
+        [pscustomobject]@{
+            Handle = 333; ProcessId = $PID; Visible = $true
+            Title = 'harness'; ClassName = 'ConsoleWindowClass'
+            Width = 800; Height = 600
+        }
+    )
+}
+function New-RealDictationForegroundGuard {
+    param([long]$Handle, [string]$TitlePattern)
+    $guard = [pscustomobject]@{
+        ForegroundLost = $false
+        CancelSent = $false
+    }
+    $guard | Add-Member -MemberType ScriptMethod -Name Start -Value { }
+    $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
+    $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $guard
 }
 function Set-RealDictationForegroundWindow {
     param([long]$Handle)
@@ -1692,6 +1727,10 @@ Assert-Contains 'module distinguishes an unreadable startup entry from an absent
     $module 'Get-RealDictationStartupEntry'
 Assert-Contains 'module confirms startup absence from enumerated value names' `
     $module '$key.GetValueNames()'
+Assert-Contains 'module exposes desktop-window enumeration for isolation checks' `
+    $module 'function Get-RealDictationDesktopWindow'
+Assert-Contains 'module exposes the event-driven foreground guard' `
+    $module 'function New-RealDictationForegroundGuard'
 
 $interop = Read-Text 'scripts/windows-real-dictation-interop.cs'
 Assert-Contains 'interop injects real keyboard input' $interop 'SendInput(1, new[] { input }'
@@ -1719,6 +1758,16 @@ Assert-NotContains 'interop never blocks on synchronous ShowWindow' `
 Assert-Contains 'interop bounds the focus retry with the worker join' $interop 'worker.Join(budget)'
 Assert-Contains 'interop drains the render buffer before crediting playback' `
     $interop 'frames remain queued'
+Assert-Contains 'interop installs a foreground/title WinEvent hook' `
+    $interop 'SetWinEventHook'
+Assert-Contains 'interop watches foreground changes for the guard' `
+    $interop 'EventSystemForeground'
+Assert-Contains 'interop watches title changes for the guard' `
+    $interop 'EventObjectNameChange'
+Assert-Contains 'interop cancels dictation on the guard event thread' `
+    $interop 'Native.SendEscapeKey()'
+Assert-Contains 'interop enumerates all visible desktop windows' `
+    $interop 'FindDesktopWindows'
 
 $validation = Read-Text 'windows/VALIDATION.md'
 Assert-Contains 'validation documents the opt-in workflow' $validation 'windows-real-dictation.yml'

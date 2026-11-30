@@ -1202,6 +1202,28 @@ function Get-RealDictationProcessWindow {
         ForEach-Object { ConvertTo-RealDictationWindow -Window $_ })
 }
 
+function Get-RealDictationDesktopWindow {
+    <# Returns every visible top-level window on the current desktop. #>
+    Initialize-RealDictationInterop
+    return @([NanoDictate.RealDictation.Native]::FindDesktopWindows() |
+        ForEach-Object { ConvertTo-RealDictationWindow -Window $_ })
+}
+
+function New-RealDictationForegroundGuard {
+    <#
+      Creates an event-driven guard that cancels dictation as soon as the test
+      editor stops owning the foreground or its title stops naming this run's
+      unique document. Start() installs the WinEvent hook; Dispose() removes it.
+    #>
+    param(
+        [Parameter(Mandatory)][long]$Handle,
+        [Parameter(Mandatory)][string]$TitlePattern
+    )
+
+    Initialize-RealDictationInterop
+    return [NanoDictate.RealDictation.ForegroundGuard]::new($Handle, $TitlePattern)
+}
+
 function ConvertTo-RealDictationWindow {
     param($Window)
 
@@ -1427,6 +1449,8 @@ Export-ModuleMember -Function @(
     'Get-RealDictationWindowByTitlePattern'
     'Get-RealDictationForegroundWindow'
     'Get-RealDictationProcessWindow'
+    'Get-RealDictationDesktopWindow'
+    'New-RealDictationForegroundGuard'
     'Set-RealDictationForegroundWindow'
     'Get-RealDictationEditorText'
     'Save-RealDictationScreenshot'
