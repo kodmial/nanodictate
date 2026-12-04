@@ -1400,60 +1400,77 @@ try {
     if ($remainingAgents.Count -gt 0) {
         $agentTerminationForced = $true
         $cleanupFailed = $true
+        # Terminate and close the job while the foreground guard is still
+        # active. Closing the handle here, rather than leaving it for process
+        # teardown after the guard thread has already been destroyed, removes
+        # the ordering race between hook removal and kill-on-close.
         if ($null -ne $agentJob) {
             try {
                 $agentJob.Terminate()
             } catch {
                 Write-Warning "Could not terminate the launched-agent job: $_"
             }
-        }
-        foreach ($remainingAgent in $remainingAgents) {
             try {
-                Stop-Process -Id ([int]$remainingAgent) -Force -ErrorAction Stop
+                $agentJob.Dispose()
+                $agentJob = $null
             } catch {
-                Write-Warning "Could not force-stop launched agent pid ${remainingAgent}: $_"
+                Write-Warning "Could not close the launched-agent job: $_"
             }
         }
-        $terminationStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        $terminationTimeoutSeconds = 15
-        while ($terminationStopwatch.Elapsed.TotalSeconds -lt $terminationTimeoutSeconds) {
+        # Retain the foreground guard until every launched agent is confirmed
+        # gone. Exiting while one remains could remove the guard hook before
+        # the job kill has completed, so keep waiting and retrying the hard
+        # termination instead of relying on process teardown ordering.
+        $lastTerminationWarning = [DateTime]::UtcNow
+        $lastForceStopAttempt = [DateTime]::MinValue
+        while ($true) {
             $remainingAgents = @($agentProcessIds | Where-Object {
                 $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue)
             })
             if ($remainingAgents.Count -eq 0) {
                 break
             }
+            # Retry the hard termination periodically; a single failed call
+            # must not leave the harness waiting forever for a process that
+            # can still be stopped.
+            if (([DateTime]::UtcNow - $lastForceStopAttempt).TotalSeconds -ge 1) {
+                $forceStopError = $null
+                foreach ($remainingAgent in $remainingAgents) {
+                    try {
+                        Stop-Process -Id ([int]$remainingAgent) -Force -ErrorAction Stop
+                    } catch {
+                        $forceStopError = $_
+                    }
+                }
+                $lastForceStopAttempt = [DateTime]::UtcNow
+                if ($null -ne $forceStopError) {
+                    Write-Warning "Could not force-stop a launched agent process: $forceStopError"
+                }
+            }
+            if (([DateTime]::UtcNow - $lastTerminationWarning).TotalSeconds -ge 30) {
+                Write-Warning ("Still waiting for launched agent process(es) {0} to terminate; the foreground guard remains active." -f
+                    ($remainingAgents -join ', '))
+                $lastTerminationWarning = [DateTime]::UtcNow
+            }
             Start-Sleep -Milliseconds 100
         }
     }
-    if ($remainingAgents.Count -eq 0) {
-        foreach ($guard in $script:retainedForegroundGuards) {
-            try {
-                $guard.Dispose()
-            } catch {
-                Write-Warning "Could not dispose the foreground guard: $_"
-            }
+    foreach ($guard in $script:retainedForegroundGuards) {
+        try {
+            $guard.Dispose()
+        } catch {
+            Write-Warning "Could not dispose the foreground guard: $_"
         }
-        $script:retainedForegroundGuards.Clear()
-        if ($null -ne $agentJob) {
-            $agentJob.Dispose()
-            $agentJob = $null
-        }
-        if ($null -ne $stopHelperError) {
-            Add-Limitation "The qualification stop helper failed ($($stopHelperError.Exception.Message)); the launched agent process(es) were force-terminated before the foreground guard was released."
-        } elseif ($agentTerminationForced) {
-            Add-Limitation "The stop helper returned but launched agent process(es) remained; they were force-terminated before the foreground guard was released."
-        }
-    } else {
-        $cleanupFailed = $true
-        $exitBoundary = if ($null -ne $agentJob) {
-            'The kill-on-close job object remains open, so Windows terminates them when the harness exits.'
-        } else {
-            'No kill-on-close job object remains, so termination after harness exit is not guaranteed.'
-        }
-        Add-Limitation "Launched agent process(es) $($remainingAgents -join ', ') could not be confirmed terminated after the stop request; insertion completion is unconfirmed, so the foreground guard remained active until the harness exits. $exitBoundary"
-        Write-Warning ("The foreground guard remains active because launched agent process(es) {0} could not be confirmed terminated. {1}" -f
-            ($remainingAgents -join ', '), $exitBoundary)
+    }
+    $script:retainedForegroundGuards.Clear()
+    if ($null -ne $agentJob) {
+        $agentJob.Dispose()
+        $agentJob = $null
+    }
+    if ($null -ne $stopHelperError) {
+        Add-Limitation "The qualification stop helper failed ($($stopHelperError.Exception.Message)); the launched agent process(es) were force-terminated before the foreground guard was released."
+    } elseif ($agentTerminationForced) {
+        Add-Limitation "The stop helper returned but launched agent process(es) remained; they were force-terminated before the foreground guard was released."
     }
     $uninstallConfirmed = $false
     $partialInstallation = $false

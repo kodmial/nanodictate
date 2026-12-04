@@ -881,10 +881,12 @@ Assert-NotContains 'harness no longer disposes the guard while insertion may sti
     $harness 'Wait-RealDictationInsertionSettled'
 Assert-Contains 'harness retains the guard when the HUD wait throws' `
     $harness '$waitError = $_'
-Assert-Match 'harness disposes guards only after stopping the launched agent' `
-    $harness '(?s)Stop-NanoDictateProcessesUnderPath -InstallDirectory \$installedDirectory.*?\$remainingAgents = @\(\$agentProcessIds.*?if \(\$remainingAgents\.Count -eq 0\).*?\$guard\.Dispose\(\)'
+Assert-Match 'harness terminates and closes the launched-agent job before waiting' `
+    $harness '(?s)\$agentJob\.Terminate\(\).*?\$agentJob\.Dispose\(\).*?while \(\$true\)'
+Assert-Match 'harness retains the foreground guard until agent termination is confirmed' `
+    $harness '(?s)while \(\$true\).*?if \(\$remainingAgents\.Count -eq 0\)\s*\{\s*break\s*\}.*?\$guard\.Dispose\(\)'
 Assert-Match 'harness marks an unconfirmed launched-agent stop as a cleanup failure' `
-    $harness '(?s)\$remainingAgents = @\(\$agentProcessIds.*?\} else \{\s+\$cleanupFailed = \$true.*?could not be confirmed terminated'
+    $harness '(?s)\$remainingAgents = @\(\$agentProcessIds.*?\$agentTerminationForced = \$true\s+\$cleanupFailed = \$true'
 Assert-Contains 'harness records a stop-helper failure as cleanup failure' `
     $harness '$cleanupFailed = $true'
 Assert-Match 'harness keeps insertion credit independent of a quiet interval' `
@@ -2424,6 +2426,11 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             ([Array]::IndexOf($unconfirmedEvents, 'job-create') -ge 0 -and
                 [Array]::IndexOf($unconfirmedEvents, "job-assign:$($unconfirmedAgent.Id)") -ge 0 -and
                 [Array]::IndexOf($unconfirmedEvents, 'job-terminate') -ge 0) `
+            "guard events: $($unconfirmedEvents -join ', ')"
+        $jobDisposeIndex = [Array]::IndexOf($unconfirmedEvents, 'job-dispose')
+        $guardDisposeIndex = [Array]::IndexOf($unconfirmedEvents, 'dispose')
+        Assert-True 'failed stop with separate agent: the job is closed before the guard is released' `
+            ($jobDisposeIndex -ge 0 -and $guardDisposeIndex -gt $jobDisposeIndex) `
             "guard events: $($unconfirmedEvents -join ', ')"
         if ($unconfirmedAgentStillRunning) {
             Stop-Process -Id $unconfirmedAgent.Id -Force -ErrorAction SilentlyContinue

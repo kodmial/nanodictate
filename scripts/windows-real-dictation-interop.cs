@@ -311,10 +311,10 @@ namespace NanoDictate.RealDictation
 
     /// <summary>
     /// Owns the launched product processes in a Windows job object configured
-    /// with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. If the harness exits before it
-    /// has confirmed agent termination, closing the job terminates its members
-    /// so a pending insertion cannot be delivered after the foreground guard
-    /// is gone.
+    /// with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. On the forced-termination path
+    /// the harness closes this job explicitly while the foreground guard is
+    /// still active, then waits for every member to exit. That ordering keeps
+    /// a pending insertion from being delivered after the guard hook is gone.
     /// </summary>
     public sealed class AgentProcessJob : IDisposable
     {
