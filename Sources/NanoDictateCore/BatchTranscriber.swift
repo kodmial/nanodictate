@@ -108,11 +108,121 @@ public protocol BatchHTTPTransport: AnyObject {
 }
 
 /// Реальный транспорт батча: URLSession.
+///
+/// По умолчанию — прямой `URLSession.shared`. Для `transport = "proxy"`
+/// создаётся отдельная сессия с CONNECT-прокси (`ProxyTransportSupport`):
+/// URL запроса не переписывается, прокси-аутентификация отвечается
+/// делегатом только при наличии кредов, ошибки соединения называют прокси.
 public final class URLSessionBatchTransport: BatchHTTPTransport {
-  public init() {}
+  private let session: URLSession
+  private let proxyEndpoint: ProxyEndpoint?
+  private let proxyDelegate: ProxyAuthenticationDelegate?
+
+  public init() {
+    self.session = .shared
+    self.proxyEndpoint = nil
+    self.proxyDelegate = nil
+  }
+
+  public init(
+    proxy endpoint: ProxyEndpoint,
+    resourceTimeout: TimeInterval = ProxyTransportSupport.defaultResourceTimeout
+  ) {
+    let delegate = ProxyAuthenticationDelegate(
+      username: endpoint.username, password: endpoint.password)
+    // The batch budget (`timeout_seconds`) bounds both the request idle timer
+    // and the full transfer: URLSession's request timeout is an idle timer for
+    // the whole task, so capping it below the budget would truncate a slow
+    // origin and turn a normal chunk into a skipped placeholder.
+    self.session = ProxyTransportSupport.makeSession(
+      endpoint: endpoint, delegate: delegate, requestTimeout: resourceTimeout)
+    self.proxyEndpoint = endpoint
+    self.proxyDelegate = delegate
+  }
+
+  /// Internal seam for tests: reuse a session with stubbed responses while
+  /// exercising the proxied response path.
+  init(
+    session: URLSession, proxyEndpoint: ProxyEndpoint,
+    proxyDelegate: ProxyAuthenticationDelegate? = nil
+  ) {
+    self.session = session
+    self.proxyEndpoint = proxyEndpoint
+    self.proxyDelegate = proxyDelegate
+  }
+
+  deinit {
+    if proxyEndpoint != nil {
+      session.finishTasksAndInvalidate()
+    }
+  }
+
+  /// Effective CONNECT proxy dictionary of the batch session (nil — direct).
+  /// Internal seam for tests; production uses it only through `session`.
+  var connectionProxyDictionary: [AnyHashable: Any]? {
+    session.configuration.connectionProxyDictionary
+  }
+
+  /// Effective resource (full transfer) timeout of the batch session.
+  /// Internal seam for tests; equals the batch budget (`timeout_seconds`).
+  var configuredResourceTimeout: TimeInterval {
+    session.configuration.timeoutIntervalForResource
+  }
+
+  /// Effective request idle timeout of the batch session. Internal seam for
+  /// tests; must equal the batch budget, not a separate CONNECT constant.
+  var configuredRequestTimeout: TimeInterval {
+    session.configuration.timeoutIntervalForRequest
+  }
 
   public func send(request: URLRequest) async throws -> BatchHTTPResponse {
-    let (data, response) = try await URLSession.shared.data(for: request)
+    if let proxyEndpoint {
+      // The request keeps the caller's transfer budget (batch
+      // `timeout_seconds`); the session's idle and resource limits use the
+      // same budget, so a slow-but-connected origin is never truncated below
+      // the time the caller is willing to wait.
+      // Per-request delegate: its challenge state covers only this chunk, so
+      // a challenge observed by another concurrent chunk never misclassifies
+      // this failure as authentication.
+      let requestDelegate = ProxyAuthenticationDelegate(
+        username: proxyEndpoint.username, password: proxyEndpoint.password)
+      let data: Data
+      let response: URLResponse
+      do {
+        (data, response) = try await session.data(for: request, delegate: requestDelegate)
+      } catch {
+        // A proxy challenge may be delivered at task level (request delegate)
+        // or at session level (session delegate, some Foundation versions).
+        // Either observation means the CONNECT proxy asked for credentials,
+        // so a 407 must be reported as authentication, not a retryable
+        // connection error.
+        let challenged =
+          requestDelegate.didReceiveProxyChallenge
+          || (proxyDelegate?.didReceiveProxyChallenge ?? false)
+        guard
+          let failure = ProxyTransportSupport.failure(
+            error: error, endpoint: proxyEndpoint,
+            proxyAuthenticationChallenged: challenged)
+        else {
+          throw error
+        }
+        if let response = Self.proxyFailureResponse(failure) {
+          return response
+        }
+        throw Self.proxyFailureError(failure)
+      }
+      // A response from the tunneled origin (including 5xx) is a normal
+      // provider response: callers keep its status and Retry-After and apply
+      // the regular provider-error path. Only CONNECT/auth failures are
+      // attributed to the proxy above.
+      return try Self.makeResponse(data: data, response: response)
+    }
+    let (data, response) = try await session.data(for: request)
+    return try Self.makeResponse(data: data, response: response)
+  }
+
+  /// Batch response from a URLSession result (shared by direct and proxied).
+  static func makeResponse(data: Data, response: URLResponse) throws -> BatchHTTPResponse {
     guard let httpResponse = response as? HTTPURLResponse else {
       throw URLError(.badServerResponse)
     }
@@ -122,6 +232,32 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
       headers[stringKey.lowercased()] = stringValue
     }
     return BatchHTTPResponse(status: httpResponse.statusCode, headers: headers, body: data)
+  }
+
+  /// Authentication failures are reported as a normal 407 response so the
+  /// batch runner aborts (non-retryable auth failure) instead of retrying
+  /// every chunk. The sanitized proxy message is carried in the body so the
+  /// CLI prints the endpoint and reason instead of an empty response. Other
+  /// proxy failures are thrown and stay retryable exactly like direct
+  /// transport errors.
+  static func proxyFailureResponse(_ failure: ProxyFailure) -> BatchHTTPResponse? {
+    guard case .authentication(let message) = failure else { return nil }
+    return BatchHTTPResponse(status: 407, headers: [:], body: Data(message.utf8))
+  }
+
+  static func proxyFailureError(_ failure: ProxyFailure) -> Error {
+    switch failure {
+    case .authentication(let message):
+      return URLError(.userAuthenticationRequired, userInfo: [NSLocalizedDescriptionKey: message])
+    case .timeout(let message):
+      return URLError(.timedOut, userInfo: ProxyTransportSupport.failureUserInfo(message))
+    case .tls(let message):
+      return URLError(
+        .secureConnectionFailed, userInfo: ProxyTransportSupport.failureUserInfo(message))
+    case .connection(let message), .tunnel(let message):
+      return URLError(
+        .cannotConnectToHost, userInfo: ProxyTransportSupport.failureUserInfo(message))
+    }
   }
 }
 
@@ -459,7 +595,11 @@ public enum BatchTranscriber {
     cutAtPauses: Bool = true,
     pauseDuration: TimeInterval = 0.3,
     maxDrift: TimeInterval = 5.0,
-    onProgress: ProgressHandler? = nil
+    onProgress: ProgressHandler? = nil,
+    /// `true` when `sendOne` routes through the forward proxy. A 407 is then
+    /// a terminal proxy-authentication failure; for direct transports a 407
+    /// keeps normal provider 4xx handling (skip/placeholder).
+    usesProxyTransport: Bool = false
   ) async throws -> BatchOutcome {
     let content = ArrayPCMBatchContent(samples: samples, sampleRate: sampleRate)
     let specs = try BatchSegmenter.plan(
@@ -483,7 +623,8 @@ public enum BatchTranscriber {
       sendOne: sendOne,
       delay: delay,
       maxConcurrent: maxConcurrent,
-      onProgress: onProgress
+      onProgress: onProgress,
+      usesProxyTransport: usesProxyTransport
     )
   }
 
@@ -511,7 +652,9 @@ public enum BatchTranscriber {
     cutAtPauses: Bool = true,
     pauseDuration: TimeInterval = 0.3,
     maxDrift: TimeInterval = 5.0,
-    onProgress: ProgressHandler? = nil
+    onProgress: ProgressHandler? = nil,
+    /// See `run(samples:...)`: 407 is terminal only for the proxy transport.
+    usesProxyTransport: Bool = false
   ) async throws -> BatchOutcome {
     let content = try WAVFilePCMBatchContent(wavURL: fileURL)
     let specs = try BatchSegmenter.plan(
@@ -535,7 +678,8 @@ public enum BatchTranscriber {
       sendOne: sendOne,
       delay: delay,
       maxConcurrent: maxConcurrent,
-      onProgress: onProgress
+      onProgress: onProgress,
+      usesProxyTransport: usesProxyTransport
     )
   }
 
@@ -560,7 +704,8 @@ public enum BatchTranscriber {
     sendOne: @escaping SendOne,
     delay: @escaping (TimeInterval) async throws -> Void,
     maxConcurrent: Int = 1,
-    onProgress: ProgressHandler?
+    onProgress: ProgressHandler?,
+    usesProxyTransport: Bool = false
   ) async throws -> BatchOutcome {
     let started = CFAbsoluteTimeGetCurrent()
 
@@ -619,7 +764,8 @@ public enum BatchTranscriber {
         sendOne: sendOne,
         delay: delay,
         started: started,
-        onProgress: onProgress
+        onProgress: onProgress,
+        usesProxyTransport: usesProxyTransport
       )
     } else {
       outcome = try await executeParallel(
@@ -635,13 +781,24 @@ public enum BatchTranscriber {
         delay: delay,
         maxConcurrent: maxConcurrent,
         started: started,
-        onProgress: onProgress
+        onProgress: onProgress,
+        usesProxyTransport: usesProxyTransport
       )
     }
     return outcome
   }
 
   // MARK: Sequential-проход
+
+  /// Terminal auth status for a failed chunk: 401/403 mean a bad key/config
+  /// for every transport. 407 means a proxy-authentication failure ONLY when
+  /// the batch transport is the forward proxy; a direct origin 407 is a normal
+  /// provider 4xx and keeps the pre-#257 skip/placeholder behavior.
+  static func isTerminalAuthStatus(_ status: Int?, usesProxyTransport: Bool) -> Bool {
+    guard let status else { return false }
+    if status == 401 || status == 403 { return true }
+    return status == 407 && usesProxyTransport
+  }
 
   /// Последовательный проход (maxConcurrent <= 1): чанки строго по порядку;
   /// чекпоинт пишется после КАЖДОГО чанка, прогресс — по каждому чанку.
@@ -658,7 +815,8 @@ public enum BatchTranscriber {
     sendOne: @escaping SendOne,
     delay: @escaping (TimeInterval) async throws -> Void,
     started: TimeInterval,
-    onProgress: ProgressHandler?
+    onProgress: ProgressHandler?,
+    usesProxyTransport: Bool
   ) async throws -> BatchOutcome {
     var records = slots
     for (i, spec) in specs.enumerated() {
@@ -696,11 +854,13 @@ public enum BatchTranscriber {
           throw CancellationError()
         }
         if let httpError = error as? BatchHTTPError, httpError.kind == .http,
-          httpError.status == 401 || httpError.status == 403
+          Self.isTerminalAuthStatus(httpError.status, usesProxyTransport: usesProxyTransport)
         {  // swiftlint:disable:this opening_brace
-          // Auth errors are non-retryable and mean a bad key/config — abort
-          // the run instead of skipping every chunk: the checkpoint keeps
-          // the chunk unresolved so --resume retries it after the key is fixed.
+          // 401/403 are terminal for every transport; 407 only for the proxy
+          // transport (a direct origin 407 is a normal provider 4xx). Auth
+          // errors are non-retryable and mean a bad key/config — abort the run
+          // instead of skipping every chunk: the checkpoint keeps the chunk
+          // unresolved so --resume retries it after the key is fixed.
           throw httpError
         }
         text = Self.placeholder
@@ -761,7 +921,8 @@ public enum BatchTranscriber {
     delay: @escaping (TimeInterval) async throws -> Void,
     maxConcurrent: Int,
     started: TimeInterval,
-    onProgress: ProgressHandler?
+    onProgress: ProgressHandler?,
+    usesProxyTransport: Bool
   ) async throws -> BatchOutcome {
     let state = BatchRunState(total: specs.count, seeded: slots)
     let completedCount = slots.filter { $0 != nil }.count
@@ -812,10 +973,12 @@ public enum BatchTranscriber {
                 throw CancellationError()
               }
               if let httpError = error as? BatchHTTPError, httpError.kind == .http,
-                httpError.status == 401 || httpError.status == 403
+                Self.isTerminalAuthStatus(
+                  httpError.status, usesProxyTransport: usesProxyTransport)
               {  // swiftlint:disable:this opening_brace
-                // Same as sequential: abort on auth errors, keep the chunk
-                // unresolved in the checkpoint for --resume.
+                // Same as sequential: 401/403 always abort; 407 only for the
+                // proxy transport. Keep the chunk unresolved in the checkpoint
+                // for --resume.
                 throw httpError
               }
               text = Self.placeholder

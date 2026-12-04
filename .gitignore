@@ -58,3 +58,6 @@ windows/artifacts/
 
 # Mono registry emulation state written by local Windows tooling
 .mono/
+
+/.build-tc/
+/.build*/

@@ -165,7 +165,7 @@ public protocol HTTPTransport: AnyObject {
 
 /// HTTP response of an STT request (status + body + headers) — internal
 /// transcriber type; the public contract (HTTPTransport.send) stays a tuple.
-private struct STTHTTPResponse {
+struct STTHTTPResponse {
   let status: Int
   let body: Data
   let headers: [String: String]
@@ -285,6 +285,10 @@ public final class Transcriber {
   private let timeout: TimeInterval
   private let logLevel: String
   private let transport: HTTPTransport?
+  /// Configured STT transport string (`transport` config key). Used by the
+  /// forward-proxy mode (`"proxy"`); distinct from `transport`, which is the
+  /// mock HTTP-transport injection seam.
+  private let transportKind: String
   /// Network preflight before send: true — network up. Default: real check
   /// via NetworkReachability; tests inject a mock.
   private let networkChecker: () async -> Bool
@@ -307,6 +311,11 @@ public final class Transcriber {
   /// Factory for the realtime WebSocket transport (one session per dictation).
   /// nil — production `URLSessionWebSocketTransport`; tests inject a mock.
   private let realtimeTransportFactory: (() -> any RealtimeTransport)?
+  /// Test seam for the forward-proxy branch: builds the CONNECT session so
+  /// tests can install a `URLProtocol` stub and observe the real proxied
+  /// send. nil — production builds it via `ProxyTransportSupport`.
+  var proxySessionFactory:
+    ((ProxyEndpoint, ProxyAuthenticationDelegate, TimeInterval) -> URLSession)?
   /// Contextual biasing (reusable vocabulary + extra language hints from
   /// config `vocabulary` / `extra_languages`). Gated per model profile in
   /// ProviderRequestBuilder.plan; empty = previous behavior.
@@ -391,6 +400,7 @@ public final class Transcriber {
     timeout: TimeInterval = 120,
     logLevel: String = "info",
     transport: HTTPTransport? = nil,
+    transportKind: String = "",
     networkChecker: (() async -> Bool)? = nil,
     cookieRelayProvider: CookieRelayProvider? = nil,
     httpProxy: String = "",
@@ -412,6 +422,7 @@ public final class Transcriber {
     self.timeout = timeout
     self.logLevel = logLevel
     self.transport = transport
+    self.transportKind = transportKind.trimmingCharacters(in: .whitespaces)
     self.networkChecker = networkChecker ?? { await NetworkReachability.isInternetReachable() }
     self.cookieRelayProvider = cookieRelayProvider
     self.httpProxy = httpProxy
@@ -640,43 +651,73 @@ public final class Transcriber {
   /// deterministic without holding a second full-size body `Data` in memory.
   /// Mock-transport requests always carry the in-memory body and go through
   /// the transport as before.
-  /// HTTP proxy (`http_proxy` in config) — honored ONLY when it has an
-  /// https:// scheme: the request URL is rewritten "URL-as-path" — the
-  /// original URL fully becomes the PATH of the proxying URL:
+  /// HTTP proxy (`http_proxy` in config) — two modes:
+  ///
+  /// `transport = "http"`: honored ONLY when it has an https:// scheme: the
+  /// request URL is rewritten "URL-as-path" — the original URL fully becomes
+  /// the PATH of the proxying URL:
   ///   https://<httpProxy>/<full-original-URL>
-  /// E.g. for http_proxy "https://127.0.0.1:8080" and request
+  /// E.g. for http_proxy "https://proxy.example.com:8080" and request
   /// https://api.openai.com/v1/audio/transcriptions:
-  ///   https://127.0.0.1:8080/https://api.openai.com/v1/audio/transcriptions
+  ///   https://proxy.example.com:8080/https://api.openai.com/v1/audio/transcriptions
   /// Scheme-less or http:// proxies are ignored (a plain-HTTP proxy would
   /// leak the audio and the STT credentials in clear text — CWE-319) and
   /// the request goes direct, with a warning. When proxy_user/proxy_password
   /// are set, adds the header
   /// `Proxy-Authorization: Basic base64("user:pass")`.
+  ///
+  /// `transport = "proxy"`: a real HTTPS-over-CONNECT forward proxy. The
+  /// request URL is NEVER rewritten; the proxy endpoint and credentials are
+  /// applied through a dedicated URLSession (connectionProxyDictionary +
+  /// proxy-auth challenge delegate). Invalid/empty `http_proxy` fails closed
+  /// before any request is sent and never falls back to direct.
   private func send(request: URLRequest, uploadFileURL: URL? = nil) async throws
     -> STTHTTPResponse
   {
     var request = request
-    if !httpProxy.isEmpty, !httpProxy.hasPrefix("https://") {
-      Logger.log(
-        "http proxy ignored: only an https:// proxy is used (request goes direct)", level: "warn")
-    } else if !httpProxy.isEmpty, let original = request.url?.absoluteString {
-      var proxyBase = httpProxy
-      while proxyBase.hasSuffix("/") {
-        proxyBase.removeLast()
+    let usesForwardProxy = transportKind.caseInsensitiveCompare("proxy") == .orderedSame
+    let proxyEndpoint: ProxyEndpoint?
+    if usesForwardProxy {
+      do {
+        proxyEndpoint = try ProxyEndpoint.parse(
+          httpProxy, username: proxyUser, password: proxyPassword)
+      } catch ProxyEndpointParseError.httpsNotSupported {
+        throw TranscribeError.invalidResponse(
+          "proxy transport does not support an https:// http_proxy; "
+            + "use host:port or http://host:port")
+      } catch {
+        throw TranscribeError.invalidResponse(
+          "proxy transport requires a valid http_proxy (host:port or http://host:port)")
       }
-      guard let proxiedURL = URL(string: "\(proxyBase)/\(original)") else {
-        throw URLError(.badURL)
-      }
-      request.url = proxiedURL
-      if !proxyUser.isEmpty {
-        let credentials = "\(proxyUser):\(proxyPassword)"
-        let encoded = Data(credentials.utf8).base64EncodedString()
-        request.setValue("Basic \(encoded)", forHTTPHeaderField: "Proxy-Authorization")
+    } else {
+      proxyEndpoint = nil
+      if !httpProxy.isEmpty, !httpProxy.hasPrefix("https://") {
+        Logger.log(
+          "http proxy ignored: only an https:// proxy is used (request goes direct)", level: "warn")
+      } else if !httpProxy.isEmpty, let original = request.url?.absoluteString {
+        var proxyBase = httpProxy
+        while proxyBase.hasSuffix("/") {
+          proxyBase.removeLast()
+        }
+        guard let proxiedURL = URL(string: "\(proxyBase)/\(original)") else {
+          throw URLError(.badURL)
+        }
+        request.url = proxiedURL
+        if !proxyUser.isEmpty {
+          let credentials = "\(proxyUser):\(proxyPassword)"
+          let encoded = Data(credentials.utf8).base64EncodedString()
+          request.setValue("Basic \(encoded)", forHTTPHeaderField: "Proxy-Authorization")
+        }
       }
     }
     if let transport {
       let proxied = try await transport.send(request: request)
-      return STTHTTPResponse(status: proxied.status, body: proxied.body, headers: proxied.headers)
+      return STTHTTPResponse(
+        status: proxied.status, body: proxied.body, headers: proxied.headers)
+    }
+    if let proxyEndpoint {
+      return try await sendViaForwardProxy(
+        request: request, uploadFileURL: uploadFileURL, endpoint: proxyEndpoint)
     }
     let (data, response): (Data, URLResponse)
     if let uploadFileURL {
@@ -705,6 +746,105 @@ public final class Transcriber {
 }
 
 extension Transcriber {
+  // MARK: - Forward proxy
+
+  /// Send one request through a real forward proxy (HTTPS-over-CONNECT).
+  /// The URL is left intact; the proxy is applied at the URLSession level.
+  /// Errors are mapped to human-readable fail-closed messages naming the
+  /// proxy endpoint (never credentials), preserving the URLError code so
+  /// timeout/TLS handling stays distinct.
+  private func sendViaForwardProxy(
+    request: URLRequest, uploadFileURL: URL?, endpoint: ProxyEndpoint
+  ) async throws -> STTHTTPResponse {
+    let delegate = ProxyAuthenticationDelegate(
+      username: endpoint.username, password: endpoint.password)
+    // The caller's budget (dictation: 20 s, or a smaller configured timeout)
+    // is both the request idle timer and the full-transfer limit. URLSession's
+    // request timeout is an idle timer for the WHOLE task, not a CONNECT-only
+    // timer, so it must not be capped below the budget: a slow-but-connected
+    // origin would be truncated mid-request and the failure misattributed to
+    // the proxy. The session's resource timeout keeps the task bounded.
+    let budget = ProxyTransportSupport.requestTimeout(request)
+    let session =
+      proxySessionFactory?(endpoint, delegate, budget)
+      ?? ProxyTransportSupport.makeSession(
+        endpoint: endpoint, delegate: delegate, requestTimeout: budget)
+    defer { session.finishTasksAndInvalidate() }
+    do {
+      let (data, response): (Data, URLResponse)
+      if let uploadFileURL {
+        (data, response) = try await session.upload(for: request, fromFile: uploadFileURL)
+      } else {
+        (data, response) = try await session.data(for: request)
+      }
+      let result = try Self.makeResponse(data: data, response: response)
+      if let proxyError = Self.proxyResponseError(
+        status: result.status, endpoint: endpoint,
+        proxyChallengeObserved: delegate.didReceiveProxyChallenge)
+      {
+        throw proxyError
+      }
+      return result
+    } catch {
+      throw Self.proxyRequestError(
+        error, endpoint: endpoint,
+        proxyAuthenticationChallenged: delegate.didReceiveProxyChallenge)
+    }
+  }
+
+  /// Convert a failed proxied request into the fail-closed error contract:
+  /// authentication, timeout, TLS, and connection/tunnel failures stay
+  /// distinct, all name the redacted proxy endpoint, and none fall back to a
+  /// direct request.
+  static func proxyRequestError(
+    _ error: Error, endpoint: ProxyEndpoint, proxyAuthenticationChallenged: Bool
+  ) -> Error {
+    guard
+      let failure = ProxyTransportSupport.failure(
+        error: error, endpoint: endpoint,
+        proxyAuthenticationChallenged: proxyAuthenticationChallenged)
+    else {
+      return error
+    }
+    switch failure {
+    case .authentication(let message):
+      return TranscribeError.http(407, message)
+    case .timeout(let message):
+      return URLError(
+        .timedOut, userInfo: ProxyTransportSupport.failureUserInfo(message))
+    case .tls(let message):
+      return URLError(
+        .secureConnectionFailed, userInfo: ProxyTransportSupport.failureUserInfo(message))
+    case .connection(let message), .tunnel(let message):
+      return URLError(
+        .cannotConnectToHost, userInfo: ProxyTransportSupport.failureUserInfo(message))
+    }
+  }
+
+  /// Message for a terminal `URLError.timedOut`. A proxied timeout keeps the
+  /// endpoint-naming description from `proxyRequestError`; a direct timeout
+  /// keeps the canonical localized "STT timeout" message.
+  static func timeoutMessage(for error: URLError) -> String {
+    ProxyTransportSupport.isProxyFailure(error)
+      ? error.localizedDescription : sttTimeoutMessage
+  }
+
+  /// Distinct fail-closed error for a proxy response. HTTP 407 is relabeled as
+  /// a proxy-authentication failure ONLY when the proxy actually issued an
+  /// authentication challenge for this request (`proxyChallengeObserved`);
+  /// otherwise a 407 came from the origin and stays a normal provider
+  /// response. Other statuses, including origin 5xx, keep normal handling: a
+  /// server error is a provider failure with its own retry/backoff semantics,
+  /// not a proxy tunnel failure. A proxy 5xx answering CONNECT never reaches
+  /// this point: CFNetwork reports it as a connection/tunnel error before any
+  /// HTTP response exists (see `ProxyTransportSupport.failure`).
+  static func proxyResponseError(
+    status: Int, endpoint: ProxyEndpoint, proxyChallengeObserved: Bool
+  ) -> TranscribeError? {
+    guard status == 407, proxyChallengeObserved else { return nil }
+    return .http(407, ProxyTransportSupport.authenticationMessage(endpoint: endpoint))
+  }
+
   // MARK: - Upload preparation (extension keeps the main class body small)
 
   /// Encode WAV bytes to the capability-gated upload container.
@@ -800,6 +940,16 @@ extension Transcriber {
     }
     let parsed = try RustEngine.parseTranscriptResponse(body: body, path: transcriptPath)
     return TranscriptionResult(text: parsed.text, rawData: body, words: parsed.words)
+  }
+
+  /// Test seam: one send through the regular `send` pipeline (including the
+  /// forward-proxy branch) exposed so tests can assert the proxied
+  /// status/body/headers and the mapped errors without the retry wrapper.
+  /// Not used in production.
+  func sendForTesting(request: URLRequest, uploadFileURL: URL? = nil) async throws
+    -> STTHTTPResponse
+  {  // swiftlint:disable:this opening_brace
+    try await send(request: request, uploadFileURL: uploadFileURL)
   }
 }
 
@@ -1178,7 +1328,7 @@ extension Transcriber {
         // (see OverlayController.processingMaxDuration).
         Logger.log(
           "STT timeout (attempt \(attempt)): \(error.localizedDescription)", level: "error")
-        throw TranscribeError.network(Self.sttTimeoutMessage)
+        throw TranscribeError.network(Self.timeoutMessage(for: error))
       } catch {
         // Transport-level (network) failure — eligible for retry.
         let message = error.localizedDescription
