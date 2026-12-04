@@ -865,6 +865,14 @@ Assert-Contains 'harness installs an event-driven foreground guard before Return
     $harness 'New-RealDictationForegroundGuard'
 Assert-Match 'harness checks the guard before sending Return' `
     $harness '(?s)\$guard\.Start\(\).*?if \(-not \$guard\.CheckNow\(\)\).*?Send-RealDictationKey -Key ''return'''
+Assert-Contains 'harness verifies the guard hook immediately before Return' `
+    $harness '$hookVerified = $guard.VerifyKeyboardHook(500)'
+Assert-Match 'harness cancels when the guard hook no longer acknowledges a probe' `
+    $harness '(?s)\$hookVerified = \$guard\.VerifyKeyboardHook\(500\).*?if \(\$hookVerified -and \$guard\.CheckNow\(\)\).*?Send-RealDictationKey -Key ''return'''
+Assert-Contains 'harness verifies the guard hook again after provider completion' `
+    $harness '$hookHealthyAfterCompletion = $guard.VerifyKeyboardHook(500)'
+Assert-Match 'harness withholds insertion credit when the guard hook stops answering' `
+    $harness '(?s)\$null -eq \$waitError -and \$hookHealthyAfterCompletion -eq \$true'
 Assert-Contains 'harness cancels when the foreground guard reports a loss' `
     $harness '$guard.CancelSent'
 Assert-Contains 'harness fails closed when the foreground guard cannot be installed' `
@@ -890,7 +898,7 @@ Assert-Match 'harness marks an unconfirmed launched-agent stop as a cleanup fail
 Assert-Contains 'harness records a stop-helper failure as cleanup failure' `
     $harness '$cleanupFailed = $true'
 Assert-Match 'harness keeps insertion credit independent of a quiet interval' `
-    $harness '(?s)\$insertionTargetHeld = \[bool\]\(\$requested.*?\$null -eq \$waitError -and\s+\$postStopEditorIsolation\.Isolated'
+    $harness '(?s)\$insertionTargetHeld = \[bool\]\(\$requested.*?\$null -eq \$waitError -and\s+\$hookHealthyAfterCompletion -eq \$true -and\s+\$postStopEditorIsolation\.Isolated'
 Assert-Contains 'harness checks that the editor exposes only the test document' `
     $harness 'single-document editor before activation'
 Assert-Contains 'harness refuses to activate dictation in a multi-document editor' `
@@ -1193,6 +1201,7 @@ try {
     $realModulePath = Join-Path $repoRoot 'scripts/windows-real-dictation.psm1'
     $moduleStub = @'
 Import-Module '__REAL_MODULE__' -Force
+$script:RealDictationTestHookProbeCount = 0
 function Test-RealDictationPlatform { return $true }
 function Get-RealDictationSessionProbe {
     return [pscustomobject]@{
@@ -1336,6 +1345,19 @@ function New-RealDictationForegroundGuard {
     }
     $guard | Add-Member -MemberType ScriptMethod -Name Start -Value { }
     $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
+    $guard | Add-Member -MemberType ScriptMethod -Name VerifyKeyboardHook -Value {
+        param([int]$TimeoutMilliseconds)
+        $script:RealDictationTestHookProbeCount++
+        if ($env:ND_TEST_GUARD_HOOK_FAILURE -eq 'before' -and
+            $script:RealDictationTestHookProbeCount -eq 1) {
+            return $false
+        }
+        if ($env:ND_TEST_GUARD_HOOK_FAILURE -eq 'after' -and
+            $script:RealDictationTestHookProbeCount -eq 2) {
+            return $false
+        }
+        return $true
+    }
     $guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
         if ($env:ND_TEST_GUARD_EVENTS) {
             $agentAlive = $false
@@ -1603,6 +1625,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_STARTUP_ENTRY_MODE = $env:ND_TEST_STARTUP_ENTRY_MODE
         ND_TEST_AUDIO_ROUTE = $env:ND_TEST_AUDIO_ROUTE
         ND_TEST_GUARD_LOST_AT_COMPLETION = $env:ND_TEST_GUARD_LOST_AT_COMPLETION
+        ND_TEST_GUARD_HOOK_FAILURE = $env:ND_TEST_GUARD_HOOK_FAILURE
         ND_TEST_EDITOR_PHRASE = $env:ND_TEST_EDITOR_PHRASE
         ND_TEST_HUD_IGNORE_RETURN = $env:ND_TEST_HUD_IGNORE_RETURN
         ND_TEST_GUARD_EVENTS = $env:ND_TEST_GUARD_EVENTS
@@ -2124,8 +2147,10 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         # credited as an insertion. Run the complete stubbed path once as a
         # control and once with the guard reporting the loss during completion.
         $guardScenarios = @(
-            @{ Name = 'insertion target held through provider completion'; Lost = $false; ExitCode = 0 }
-            @{ Name = 'focus change during provider completion'; Lost = $true; ExitCode = 2 }
+            @{ Name = 'insertion target held through provider completion'; Lost = $false; HookFailure = ''; ExitCode = 0 }
+            @{ Name = 'focus change during provider completion'; Lost = $true; HookFailure = ''; ExitCode = 2 }
+            @{ Name = 'guard hook silently removed before Return'; Lost = $false; HookFailure = 'before'; ExitCode = 2 }
+            @{ Name = 'guard hook silently removed after Return'; Lost = $false; HookFailure = 'after'; ExitCode = 2 }
         )
         foreach ($scenario in $guardScenarios) {
             $guardRoot = Join-Path $failureRoot ('guard-' + [guid]::NewGuid().ToString('N'))
@@ -2157,6 +2182,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_STARTUP_ENTRY_MODE = ''
             $env:ND_TEST_EDITOR_PHRASE = 'two words'
             $env:ND_TEST_GUARD_LOST_AT_COMPLETION = if ($scenario.Lost) { '1' } else { '' }
+            $env:ND_TEST_GUARD_HOOK_FAILURE = $scenario.HookFailure
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $guardEvidence `
@@ -2174,7 +2200,25 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                     Where-Object { $_.name -eq 'insertion target held through provider completion' })
                 $insertedSegments = @($guardSegments |
                     Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
-                if ($scenario.Lost) {
+                if ($scenario.HookFailure) {
+                    Assert-True "$($scenario.Name): the phrase is not credited" `
+                        ($insertedSegments.Count -eq 1 -and -not $insertedSegments[0].observed) `
+                        'a removed keyboard hook must not credit insertion'
+                    $expectedLimitation = if ($scenario.HookFailure -eq 'before') {
+                        'did not acknowledge an injected probe'
+                    } else {
+                        'stopped acknowledging probes during provider completion'
+                    }
+                    Assert-True "$($scenario.Name): evidence records the unanswered hook probe" `
+                        (@($guardEvidenceJson.limitations |
+                            Where-Object { $_.Contains($expectedLimitation) }).Count -eq 1) `
+                        'the evidence does not record the unanswered hook probe'
+                    if ($scenario.HookFailure -eq 'after') {
+                        Assert-True "$($scenario.Name): insertion target is not held" `
+                            ($heldSegments.Count -eq 1 -and -not $heldSegments[0].observed) `
+                            'a removed keyboard hook must not hold the insertion target'
+                    }
+                } elseif ($scenario.Lost) {
                     Assert-Equal "$($scenario.Name): insertion target is not held" `
                         $heldSegments.Count 1
                     Assert-True "$($scenario.Name): the loss is recorded as unverified" `
@@ -2203,6 +2247,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         # the guard only after the product acknowledges the cancel. Exercise
         # both the playback and no-route stop paths and prove that a timed-out
         # stop cannot credit an insertion.
+        $env:ND_TEST_GUARD_HOOK_FAILURE = ''
         $stopTimeoutScenarios = @(
             @{ Name = 'playback stop timeout'; AudioRoute = 'virtual'; ExpectInsertion = $true }
             @{ Name = 'no-route stop timeout'; AudioRoute = ''; ExpectInsertion = $false }
@@ -2691,6 +2736,12 @@ Assert-Contains 'interop records every injected keyboard event' `
     $interop 'Interlocked.Exchange(ref _lastInjectedInputMilliseconds, Environment.TickCount64)'
 Assert-Contains 'interop discards injected input when the target is no longer active' `
     $interop 'return new IntPtr(1);'
+Assert-Contains 'interop probes the low-level keyboard hook for silent removal' `
+    $interop 'VerifyKeyboardHook'
+Assert-Contains 'interop uses a harmless untranslated key for the hook probe' `
+    $interop 'VkF24'
+Assert-Contains 'interop acknowledges the injected hook probe from the callback' `
+    $interop 'ProbeExtraInfoBase'
 Assert-Contains 'interop removes the insertion filter when the guard is disposed' `
     $interop 'UnhookWindowsHookEx'
 Assert-Contains 'interop enumerates all visible desktop windows' `

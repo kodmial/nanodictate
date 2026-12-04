@@ -105,6 +105,8 @@ namespace NanoDictate.RealDictation
         private volatile bool _cancelSent;
         private volatile bool _disposed;
         private long _lastInjectedInputMilliseconds;
+        private int _probeSequence;
+        private int _probeAcknowledged;
         private Exception _error;
 
         public ForegroundGuard(long targetHandle, string titlePattern)
@@ -157,6 +159,47 @@ namespace NanoDictate.RealDictation
         {
             CheckTarget();
             return !_foregroundLost;
+        }
+
+        /// <summary>
+        /// Injects a harmless untranslated key and confirms this guard's
+        /// keyboard hook observed it. Windows silently removes a low-level
+        /// hook whose callback exceeds LowLevelHooksTimeout, and there is no
+        /// query API for that removal, so an end-to-end probe is the only way
+        /// to prove the insertion filter is still installed. Call this before
+        /// requesting transcription and again after provider completion: a
+        /// removed hook is never reinstalled, so both checks bracket the whole
+        /// insertion window. Returns false when the hook no longer answers.
+        /// </summary>
+        public bool VerifyKeyboardHook(int timeoutMilliseconds)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+            if (Error != null)
+            {
+                return false;
+            }
+            int sequence;
+            do
+            {
+                sequence = Interlocked.Increment(ref _probeSequence) & 0xFFFF;
+            }
+            while (sequence == 0);
+            Interlocked.Exchange(ref _probeAcknowledged, 0);
+            var extraInfo = new IntPtr(Native.ProbeExtraInfoBase | sequence);
+            Native.SendInjectedProbeKey(extraInfo);
+            var stopwatch = Stopwatch.StartNew();
+            while (stopwatch.ElapsedMilliseconds < timeoutMilliseconds)
+            {
+                if (Interlocked.CompareExchange(ref _probeAcknowledged, sequence, sequence) == sequence)
+                {
+                    return true;
+                }
+                Thread.Sleep(5);
+            }
+            return false;
         }
 
         private void Run()
@@ -235,6 +278,12 @@ namespace NanoDictate.RealDictation
             if (!injected)
             {
                 return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+            }
+            if ((data.ExtraInfo.ToUInt64() & 0xFFFF0000UL) ==
+                (ulong)Native.ProbeExtraInfoBase)
+            {
+                Interlocked.Exchange(ref _probeAcknowledged,
+                    (int)(data.ExtraInfo.ToUInt64() & 0xFFFFUL));
             }
             Interlocked.Exchange(ref _lastInjectedInputMilliseconds, Environment.TickCount64);
             // The product's Escape cancellation must still reach it even while
@@ -855,6 +904,14 @@ namespace NanoDictate.RealDictation
             SendKey(VkEscape, true);
         }
 
+        // F24 has no text translation and no ordinary application meaning, so
+        // it is safe to inject while the test editor owns the foreground.
+        internal static void SendInjectedProbeKey(IntPtr extraInfo)
+        {
+            SendKey(VkF24, false, extraInfo);
+            SendKey(VkF24, true, extraInfo);
+        }
+
         public static void SendControlShortcut(int virtualKey)
         {
             SendKey(VkControl, false);
@@ -864,6 +921,11 @@ namespace NanoDictate.RealDictation
         }
 
         private static void SendKey(int virtualKey, bool keyUp)
+        {
+            SendKey(virtualKey, keyUp, IntPtr.Zero);
+        }
+
+        private static void SendKey(int virtualKey, bool keyUp, IntPtr extraInfo)
         {
             int inputSize = Marshal.SizeOf(typeof(Input));
             int expectedSize = IntPtr.Size == 8 ? 40 : 28;
@@ -883,7 +945,7 @@ namespace NanoDictate.RealDictation
                         scanCode = 0,
                         flags = keyUp ? KeyboardEventKeyUp : 0,
                         time = 0,
-                        extraInfo = IntPtr.Zero,
+                        extraInfo = extraInfo,
                     },
                 },
             };
@@ -1487,6 +1549,8 @@ namespace NanoDictate.RealDictation
         private const int VkReturn = 0x0D;
         internal const int VkEscape = 0x1B;
         private const int VkControl = 0x11;
+        private const int VkF24 = 0x87;
+        internal const long ProbeExtraInfoBase = 0x7A4E0000L;
         internal const uint EventSystemForeground = 0x0003;
         internal const uint EventObjectNameChange = 0x800C;
         internal const uint WinEventOutOfContext = 0x0000;

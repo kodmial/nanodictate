@@ -601,6 +601,7 @@ function Invoke-RealDictationGuardedStop {
     $editorIsolated = [bool]$editorIsolation.Isolated
     $guard = $null
     $guardError = $null
+    $hookVerified = $null
     if ($targetActive -and $desktopIsolated -and $editorIsolated) {
         try {
             $guard = New-RealDictationForegroundGuard -Handle $EditorHandle `
@@ -628,9 +629,18 @@ function Invoke-RealDictationGuardedStop {
                 # Recheck the foreground as the last action before Return. The
                 # desktop and tab inspections take time; if focus changed while
                 # they ran, the guard's event may not have been processed yet,
-                # but CheckNow() observes the change synchronously here.
+                # but CheckNow() observes the change synchronously here. Also
+                # prove the low-level hook still answers: Windows can remove it
+                # silently after a callback timeout, and retaining the guard
+                # object alone does not show that it still filters insertion.
                 if ($desktopIsolated -and $editorIsolated -and $guard.CheckNow()) {
-                    Send-RealDictationKey -Key 'return'
+                    $hookVerified = $guard.VerifyKeyboardHook(500)
+                    if ($hookVerified -and $guard.CheckNow()) {
+                        Send-RealDictationKey -Key 'return'
+                    } else {
+                        $targetActive = $false
+                        Send-RealDictationKey -Key 'escape'
+                    }
                 } else {
                     $targetActive = $false
                     Send-RealDictationKey -Key 'escape'
@@ -657,7 +667,9 @@ function Invoke-RealDictationGuardedStop {
     } elseif (-not $editorIsolated) {
         Add-Limitation ("The test editor window is not a single-document insertion target ($($editorIsolation.Reason)); the recording was cancelled without requesting transcription because another tab could receive the provider result.")
     } elseif ($null -ne $guardError) {
-        Add-Limitation "The foreground guard could not be installed ($($guardError.Exception.Message)); the recording was cancelled without requesting transcription."
+        Add-Limitation "The foreground guard could not be installed or its keyboard hook could not be verified ($($guardError.Exception.Message)); the recording was cancelled without requesting transcription."
+    } elseif ($hookVerified -eq $false) {
+        Add-Limitation "The foreground guard's low-level keyboard hook did not acknowledge an injected probe, so Windows may have silently removed it after a callback timeout; the recording was cancelled without requesting transcription."
     } elseif (-not $targetActive) {
         Add-Limitation $InactiveLimitation
     }
@@ -724,6 +736,30 @@ function Invoke-RealDictationGuardedStop {
     # will not start later (even before the first injected event). The guard is
     # therefore not disposed here: it stays active until the finally block
     # confirms the launched agent is gone.
+    # Probe the hook again after provider completion. A low-level hook that
+    # Windows removed is never reinstalled, so the pre-Return and post-stop
+    # probes together prove it filtered input for the whole insertion window.
+    $hookHealthyAfterCompletion = $null
+    if ($requested -and $null -ne $guard -and $null -eq $waitError) {
+        try {
+            $hookHealthyAfterCompletion = $guard.VerifyKeyboardHook(500)
+        } catch {
+            $hookHealthyAfterCompletion = $false
+            Add-Limitation "The foreground guard's low-level keyboard hook could not be probed after provider completion ($($_.Exception.Message)); insertion is unverified."
+        }
+        if (-not $hookHealthyAfterCompletion) {
+            try {
+                Send-RealDictationKey -Key 'escape'
+            } catch {
+                Add-Limitation "The foreground guard's low-level keyboard hook stopped answering and the Escape cancellation also failed ($($_.Exception.Message)); insertion is unverified."
+            }
+        }
+    }
+    # The probe injects input, so refresh both observations afterwards rather
+    # than crediting an insertion target that changed during the probe.
+    if ($null -ne $guard) {
+        $null = $guard.CheckNow()
+    }
     $foregroundLost = $null -ne $guard -and
         ([bool]$guard.ForegroundLost -or [bool]$guard.CancelSent)
     $postStopEditorIsolation = Get-RealDictationEditorIsolation -EditorHandle $EditorHandle `
@@ -731,13 +767,16 @@ function Invoke-RealDictationGuardedStop {
     $postStopUnexpectedWindow = Get-RealDictationUnexpectedDesktopWindow `
         -EditorHandle $EditorHandle -AgentProcessIds $AgentProcessIds
     $insertionTargetHeld = [bool]($requested -and -not $foregroundLost -and -not $timedOut -and
-        $null -eq $waitError -and
+        $null -eq $waitError -and $hookHealthyAfterCompletion -eq $true -and
         $postStopEditorIsolation.Isolated -and $null -eq $postStopUnexpectedWindow)
     if ($requested -and $foregroundLost) {
         Add-Limitation $ForegroundLostLimitation
     }
     if ($requested -and -not $postStopEditorIsolation.Isolated) {
         Add-Limitation ("The test editor window did not remain a single-document insertion target through provider completion ($($postStopEditorIsolation.Reason)); insertion is unverified.")
+    }
+    if ($requested -and $hookHealthyAfterCompletion -eq $false) {
+        Add-Limitation "The foreground guard's low-level keyboard hook stopped acknowledging probes during provider completion, so Windows may have silently removed it after a callback timeout; the recording was cancelled and insertion is unverified."
     }
     if ($requested -and $null -ne $postStopUnexpectedWindow) {
         Add-Limitation ("Another application window '{0}' (pid {1}, class '{2}') was visible after provider completion; insertion is unverified." -f
@@ -746,8 +785,8 @@ function Invoke-RealDictationGuardedStop {
     if ($requested) {
         Add-Segment -Name 'insertion target held through provider completion' `
             -Observed $insertionTargetHeld `
-            -Detail ("foreground lost: {0}; editor after completion: {1}; other application window after completion: {2}" -f
-                $foregroundLost, $postStopEditorIsolation.Reason,
+            -Detail ("foreground lost: {0}; guard hook healthy after completion: {1}; editor after completion: {2}; other application window after completion: {3}" -f
+                $foregroundLost, $hookHealthyAfterCompletion, $postStopEditorIsolation.Reason,
                 $(if ($null -eq $postStopUnexpectedWindow) { '<none>' } else {
                     "'$($postStopUnexpectedWindow.Title)' (pid $($postStopUnexpectedWindow.ProcessId), class $($postStopUnexpectedWindow.ClassName))"
                 }))

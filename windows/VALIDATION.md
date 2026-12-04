@@ -195,11 +195,17 @@ keyboard hook while it is active: because the product inserts with `SendInput`,
 injected insertion keystrokes are discarded if the foreground or active tab is
 no longer this run's document, even if the asynchronous Escape cancellation has
 not been processed yet. Escape itself is always passed through so the product
-can still cancel. The guard is released only after the launched agent is
+can still cancel. Windows can silently remove a low-level hook whose callback
+times out, so the harness injects a harmless F24 probe immediately before
+Return and again after provider completion; both probes must be acknowledged by
+the guard hook, and a missing acknowledgement cancels the recording instead of
+crediting insertion. The guard is released only after the launched agent is
 confirmed gone. If the graceful stop leaves a process behind, the harness
 terminates and closes the kill-on-close job while the guard is still active,
 then waits for every launched process to exit instead of relying on harness
-teardown ordering. The foreground is also rechecked synchronously after the
+teardown ordering. If the harness itself is forcibly terminated, Windows
+closes the kill-on-close job handle with the process, so the agent cannot
+outlive the guard. The foreground is also rechecked synchronously after the
 desktop and tab inspections and immediately before Return. Close other
 applications and close other Notepad tabs, or use a dedicated Windows session,
 for a local full run.
