@@ -215,16 +215,19 @@ requires the real low-level hook to acknowledge a probe. It then removes that
 real hook while the guard and lock stay active and requires the next probe to
 detect the loss, so a silently removed hook during provider completion cannot
 be mistaken for a healthy one. A separate holder process owns a real guard and a
-kill-on-close job with an assigned child that keeps attempting an action
-throughout the holder's teardown and records activity immediately after the
-holder disappears, with no grace period. If the child survives the holder, it
-tries to focus a test-owned second target and inject a real Return, so the check
-observes whether any input reaches that target after the guard hook is gone. The
-holder only reports readiness after the child is watching it and the real guard
-holds the foreground, so force-terminating that holder must terminate the child
-before it can act, no action can occur after the guard is gone, and the second
-target receives no input. A control then focuses that target and injects Return
-to prove the observation is live. The check also verifies that closing a
+kill-on-close job with an assigned child that keeps attempting to focus a
+test-owned second target and inject a real Return throughout the holder's
+lifetime and teardown, and records each attempt immediately after the holder
+disappears, with no grace period. The holder acquires the foreground lock before
+the target is started, because the lock is only granted while the holder may set
+the foreground window; this ordering also keeps the target from taking the
+editor's foreground. The holder only reports readiness after the child is
+watching it and the real guard holds the foreground, so force-terminating that
+holder must terminate the child before it can act, no action can occur after the
+guard is gone, and the second target receives no inserted input during or after
+the guard holder's lifetime. A passed-through Escape is the guard's cancellation
+key, not insertion content. A control then focuses that target and injects
+Return to prove the observation is live. The check also verifies that closing a
 kill-on-close job terminates its assigned child during normal teardown. If the
 session has no interactive input desktop, the guard portion is
 skipped and the job-only portion still runs.
@@ -234,7 +237,8 @@ terminates and closes the kill-on-close job while the guard is still active,
 then waits for every launched process to exit instead of relying on harness
 teardown ordering. If the harness itself is forcibly terminated, Windows
 closes the kill-on-close job handle with the process, and the real interop
-test proves that an assigned child cannot act after the guard holder is gone.
+test proves that an assigned child cannot act during teardown or after the
+guard holder is gone.
 The contract tests also drive both the playback and no-route stop paths with a
 last-moment target loss and require Escape cancellation without Return. The
 foreground is also rechecked synchronously after the desktop and tab
