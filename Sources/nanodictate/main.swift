@@ -1015,7 +1015,12 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
       }
       return 1
     }
-    transport = URLSessionBatchTransport(proxy: endpoint)
+    // Full-transfer budget stays the batch `timeout_seconds`; the CONNECT
+    // bound is configured separately inside the proxy session.
+    let resourceTimeout =
+      config.timeoutSeconds > 0
+      ? config.timeoutSeconds : ProxyTransportSupport.defaultResourceTimeout
+    transport = URLSessionBatchTransport(proxy: endpoint, resourceTimeout: resourceTimeout)
   } else {
     transport = URLSessionBatchTransport()
   }
@@ -1049,6 +1054,11 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
     let response: BatchHTTPResponse
     do {
       response = try await transport.send(request: prepared.request)
+    } catch let batchError as BatchHTTPError {
+      // Keep the transport's own classification (status, Retry-After,
+      // proxy-vs-origin 5xx message): wrapping it as .network would lose the
+      // non-retryable 4xx/auth decision.
+      throw batchError
     } catch {
       throw BatchHTTPError.network(error.localizedDescription)
     }

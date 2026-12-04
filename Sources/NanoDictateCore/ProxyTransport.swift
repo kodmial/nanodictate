@@ -79,8 +79,10 @@ public struct ProxyEndpoint: Equatable {
 
     let host: String
     let portText: String
+    let isBracketedHost: Bool
     if value.hasPrefix("[") {
       // IPv6 literal: [2001:db8::1]:8080
+      isBracketedHost = true
       guard let close = value.firstIndex(of: "]") else {
         throw ProxyEndpointParseError.invalid
       }
@@ -91,6 +93,7 @@ public struct ProxyEndpoint: Equatable {
       }
       portText = String(value[value.index(after: afterClose)...])
     } else {
+      isBracketedHost = false
       guard let colon = value.lastIndex(of: ":") else {
         throw ProxyEndpointParseError.invalid
       }
@@ -100,7 +103,10 @@ public struct ProxyEndpoint: Equatable {
         throw ProxyEndpointParseError.invalid
       }
     }
-    guard !host.isEmpty, let port = Int(portText), (1...65535).contains(port) else {
+    guard
+      !host.isEmpty, Self.isValidHost(host, isBracketed: isBracketedHost),
+      let port = Int(portText), (1...65535).contains(port)
+    else {
       throw ProxyEndpointParseError.invalid
     }
     return ProxyEndpoint(
@@ -109,6 +115,22 @@ public struct ProxyEndpoint: Equatable {
       username: username.isEmpty ? embeddedUser : username,
       password: password.isEmpty ? embeddedPassword : password
     )
+  }
+
+  /// Reject malformed authorities at parse time. A bracketed host must be an
+  /// IPv6 literal (hex digits, colons and embedded IPv4 dots, at least one
+  /// colon); an unbracketed host must be a DNS name or IPv4 address (ASCII
+  /// letters, digits, hyphens and dots). Spaces and other punctuation fail
+  /// closed instead of reaching `AppConfig`.
+  static func isValidHost(_ host: String, isBracketed: Bool) -> Bool {
+    if isBracketed {
+      guard host.contains(":") else { return false }
+      let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF:.")
+      return host.rangeOfCharacter(from: allowed.inverted) == nil
+    }
+    let allowed = CharacterSet(
+      charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")
+    return host.rangeOfCharacter(from: allowed.inverted) == nil
   }
 }
 
@@ -152,9 +174,18 @@ extension ProxyEndpointParseError: CustomStringConvertible {
 /// Both the regular `Transcriber` path and the batch path use this type so
 /// their proxy behaviour cannot drift.
 public enum ProxyTransportSupport {
-  /// Upper bound of a proxy connection attempt (seconds). A connect timeout
-  /// surfaces as `URLError.timedOut`.
+  /// Upper bound of a proxy connection attempt (seconds): the request-level
+  /// idle limit used by `URLSession`. A connect timeout surfaces as
+  /// `URLError.timedOut`. This is a CONNECTION limit only — it must never be
+  /// applied to the full transfer, or dictation (20 s) and batch
+  /// (`timeout_seconds`) would expire mid-request.
   public static let connectTimeout: TimeInterval = 15
+
+  /// Upper bound of a full proxied transfer (seconds), independent of
+  /// `connectTimeout`. Callers with a larger budget (e.g. batch
+  /// `timeout_seconds`) pass a larger value; dictation's 20 s budget fits
+  /// comfortably.
+  public static let defaultResourceTimeout: TimeInterval = 600
 
   /// `connectionProxyDictionary` enabling HTTP and HTTPS CONNECT through the
   /// same endpoint. The request URL is never rewritten for this transport.
@@ -170,16 +201,29 @@ public enum ProxyTransportSupport {
   }
 
   /// URLSession configuration with the CONNECT proxy dictionary and a bounded
-  /// connect timeout. `waitsForConnectivity` is disabled so an unreachable
+  /// connect timeout. `timeoutIntervalForResource` is a separate transfer
+  /// budget, so a slow-but-connected request is not cut off at
+  /// `connectTimeout`. `waitsForConnectivity` is disabled so an unreachable
   /// proxy fails fast instead of waiting for a route.
-  public static func makeConfiguration(endpoint: ProxyEndpoint) -> URLSessionConfiguration {
+  public static func makeConfiguration(
+    endpoint: ProxyEndpoint,
+    resourceTimeout: TimeInterval = defaultResourceTimeout
+  ) -> URLSessionConfiguration {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.connectionProxyDictionary = connectionProxyDictionary(
       host: endpoint.host, port: endpoint.port)
     configuration.timeoutIntervalForRequest = connectTimeout
-    configuration.timeoutIntervalForResource = connectTimeout
+    configuration.timeoutIntervalForResource = resourceTimeout
     configuration.waitsForConnectivity = false
     return configuration
+  }
+
+  /// Request timeout to submit to a proxied session: the caller's own budget
+  /// when set, otherwise the connection bound. Never capped to
+  /// `connectTimeout` — the transfer budget stays the caller's (dictation
+  /// 20 s, batch `timeout_seconds`).
+  public static func requestTimeout(_ request: URLRequest) -> TimeInterval {
+    request.timeoutInterval > 0 ? request.timeoutInterval : connectTimeout
   }
 
   /// URLSession with the proxy configuration and a delegate that answers
@@ -193,10 +237,11 @@ public enum ProxyTransportSupport {
   /// Same as `makeSession(endpoint:)`, but lets the caller keep the delegate
   /// to observe whether the proxy requested authentication.
   static func makeSession(
-    endpoint: ProxyEndpoint, delegate: ProxyAuthenticationDelegate
+    endpoint: ProxyEndpoint, delegate: ProxyAuthenticationDelegate,
+    resourceTimeout: TimeInterval = defaultResourceTimeout
   ) -> URLSession {
     URLSession(
-      configuration: makeConfiguration(endpoint: endpoint),
+      configuration: makeConfiguration(endpoint: endpoint, resourceTimeout: resourceTimeout),
       delegate: delegate,
       delegateQueue: nil
     )
@@ -307,7 +352,14 @@ final class ProxyAuthenticationDelegate: NSObject, URLSessionTaskDelegate {
   private let username: String
   private let password: String
   private let lock = NSLock()
-  private var proxyChallengeSeen = false
+  /// Task identifiers whose proxy connection received an authentication
+  /// challenge. Scoped per task so one challenged chunk cannot classify a
+  /// later, unrelated failure as authentication.
+  private var challengedTaskIdentifiers = Set<Int>()
+  /// Challenges delivered without a task (some Foundation versions report
+  /// proxy challenges at session level). Only a per-request delegate can
+  /// attribute these safely; batch uses one delegate per request.
+  private var sessionLevelChallengeSeen = false
 
   init(username: String, password: String) {
     self.username = username
@@ -318,12 +370,34 @@ final class ProxyAuthenticationDelegate: NSObject, URLSessionTaskDelegate {
     !username.isEmpty || !password.isEmpty
   }
 
-  /// True once the proxy asked for authentication. Thread-safe: URLSession
-  /// delivers challenges on its own queue while the request task runs.
+  /// True once the proxy asked for authentication (any task). Thread-safe:
+  /// URLSession delivers challenges on its own queue while the request task
+  /// runs. Single-request callers use this; batch callers use
+  /// `didReceiveProxyChallenge(forTaskIdentifier:)` with a per-request
+  /// delegate.
   var didReceiveProxyChallenge: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return proxyChallengeSeen
+    return sessionLevelChallengeSeen || !challengedTaskIdentifiers.isEmpty
+  }
+
+  /// True when the proxy challenged the specific task. A challenge on another
+  /// task (or a session-level challenge unrelated to this failure) does not
+  /// count.
+  func didReceiveProxyChallenge(forTaskIdentifier identifier: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return challengedTaskIdentifiers.contains(identifier)
+  }
+
+  private func recordChallenge(taskIdentifier: Int?) {
+    lock.lock()
+    defer { lock.unlock() }
+    if let taskIdentifier {
+      challengedTaskIdentifiers.insert(taskIdentifier)
+    } else {
+      sessionLevelChallengeSeen = true
+    }
   }
 
   func urlSession(
@@ -332,7 +406,9 @@ final class ProxyAuthenticationDelegate: NSObject, URLSessionTaskDelegate {
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
-    handle(challenge: challenge, completionHandler: completionHandler)
+    handle(
+      challenge: challenge, taskIdentifier: task.taskIdentifier,
+      completionHandler: completionHandler)
   }
 
   func urlSession(
@@ -342,18 +418,27 @@ final class ProxyAuthenticationDelegate: NSObject, URLSessionTaskDelegate {
   ) {
     // Some Foundation versions deliver proxy challenges at session level
     // instead of task level; answer the same way in both places.
-    handle(challenge: challenge, completionHandler: completionHandler)
+    handle(challenge: challenge, taskIdentifier: nil, completionHandler: completionHandler)
   }
 
   private func handle(
     challenge: URLAuthenticationChallenge,
+    taskIdentifier: Int?,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
     let isProxy = challenge.protectionSpace.isProxy()
     if isProxy {
-      lock.lock()
-      proxyChallengeSeen = true
-      lock.unlock()
+      recordChallenge(taskIdentifier: taskIdentifier)
+    }
+    // A rejected credential is never resubmitted: `previousFailureCount > 0`
+    // means the Basic credential already supplied for this protection space
+    // failed. Cancel authentication so the request ends with the sanitized
+    // 407 diagnostic instead of looping on the same bad password. Origin
+    // (server) challenges keep their default handling and never see proxy
+    // credentials.
+    if isProxy, challenge.previousFailureCount > 0 {
+      completionHandler(.cancelAuthenticationChallenge, nil)
+      return
     }
     guard
       ProxyTransportSupport.shouldAnswerProxyChallenge(

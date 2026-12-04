@@ -124,10 +124,14 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
     self.proxyDelegate = nil
   }
 
-  public init(proxy endpoint: ProxyEndpoint) {
+  public init(
+    proxy endpoint: ProxyEndpoint,
+    resourceTimeout: TimeInterval = ProxyTransportSupport.defaultResourceTimeout
+  ) {
     let delegate = ProxyAuthenticationDelegate(
       username: endpoint.username, password: endpoint.password)
-    self.session = ProxyTransportSupport.makeSession(endpoint: endpoint, delegate: delegate)
+    self.session = ProxyTransportSupport.makeSession(
+      endpoint: endpoint, delegate: delegate, resourceTimeout: resourceTimeout)
     self.proxyEndpoint = endpoint
     self.proxyDelegate = delegate
   }
@@ -144,31 +148,55 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
     session.configuration.connectionProxyDictionary
   }
 
+  /// Effective resource (full transfer) timeout of the batch session.
+  /// Internal seam for tests; must stay separate from `connectTimeout`.
+  var configuredResourceTimeout: TimeInterval {
+    session.configuration.timeoutIntervalForResource
+  }
+
   public func send(request: URLRequest) async throws -> BatchHTTPResponse {
     var request = request
-    if proxyEndpoint != nil {
-      let requestTimeout =
-        request.timeoutInterval > 0 ? request.timeoutInterval : ProxyTransportSupport.connectTimeout
-      request.timeoutInterval = min(requestTimeout, ProxyTransportSupport.connectTimeout)
-    }
-    let data: Data
-    let response: URLResponse
-    do {
-      (data, response) = try await session.data(for: request)
-    } catch {
-      guard let proxyEndpoint else { throw error }
-      guard
-        let failure = ProxyTransportSupport.failure(
-          error: error, endpoint: proxyEndpoint,
-          proxyAuthenticationChallenged: proxyDelegate?.didReceiveProxyChallenge ?? false)
-      else {
-        throw error
+    if let proxyEndpoint {
+      // Keep the caller's transfer budget (batch `timeout_seconds`): the
+      // connect bound must not cap the full request.
+      request.timeoutInterval = ProxyTransportSupport.requestTimeout(request)
+      // Per-request delegate: its challenge state covers only this chunk, so
+      // a challenge observed by another concurrent chunk never misclassifies
+      // this failure as authentication.
+      let requestDelegate = ProxyAuthenticationDelegate(
+        username: proxyEndpoint.username, password: proxyEndpoint.password)
+      let data: Data
+      let response: URLResponse
+      do {
+        (data, response) = try await session.data(for: request, delegate: requestDelegate)
+      } catch {
+        guard
+          let failure = ProxyTransportSupport.failure(
+            error: error, endpoint: proxyEndpoint,
+            proxyAuthenticationChallenged: requestDelegate.didReceiveProxyChallenge)
+        else {
+          throw error
+        }
+        if let response = Self.proxyFailureResponse(failure) {
+          return response
+        }
+        throw Self.proxyFailureError(failure)
       }
-      if let response = Self.proxyFailureResponse(failure) {
-        return response
+      let result = try Self.makeResponse(data: data, response: response)
+      if let proxyError = Self.proxyHTTPError(
+        status: result.status, body: result.body, endpoint: proxyEndpoint,
+        retryAfter: result.retryAfterSeconds)
+      {
+        throw proxyError
       }
-      throw Self.proxyFailureError(failure)
+      return result
     }
+    let (data, response) = try await session.data(for: request)
+    return try Self.makeResponse(data: data, response: response)
+  }
+
+  /// Batch response from a URLSession result (shared by direct and proxied).
+  static func makeResponse(data: Data, response: URLResponse) throws -> BatchHTTPResponse {
     guard let httpResponse = response as? HTTPURLResponse else {
       throw URLError(.badServerResponse)
     }
@@ -182,11 +210,27 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
 
   /// Authentication failures are reported as a normal 407 response so the
   /// batch runner aborts (non-retryable auth failure) instead of retrying
-  /// every chunk. Other proxy failures are thrown and stay retryable exactly
-  /// like direct transport errors.
+  /// every chunk. The sanitized proxy message is carried in the body so the
+  /// CLI prints the endpoint and reason instead of an empty response. Other
+  /// proxy failures are thrown and stay retryable exactly like direct
+  /// transport errors.
   static func proxyFailureResponse(_ failure: ProxyFailure) -> BatchHTTPResponse? {
-    guard case .authentication = failure else { return nil }
-    return BatchHTTPResponse(status: 407, headers: [:], body: Data())
+    guard case .authentication(let message) = failure else { return nil }
+    return BatchHTTPResponse(status: 407, headers: [:], body: Data(message.utf8))
+  }
+
+  /// Proxy-mode HTTP 5xx from the tunneled response gets its own human-readable
+  /// message naming the redacted endpoint. Status and Retry-After are kept so
+  /// the batch runner still retries it as a transient upstream failure.
+  static func proxyHTTPError(
+    status: Int, body: Data, endpoint: ProxyEndpoint, retryAfter: TimeInterval?
+  ) -> BatchHTTPError? {
+    guard (500...599).contains(status) else { return nil }
+    let snippet = String(decoding: body, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let base = "Proxy response HTTP \(status) at \(endpoint.displayName)"
+    let message = snippet.isEmpty ? base : "\(base): \(String(snippet.prefix(300)))"
+    return BatchHTTPError(kind: .http, status: status, message: message, retryAfter: retryAfter)
   }
 
   static func proxyFailureError(_ failure: ProxyFailure) -> Error {

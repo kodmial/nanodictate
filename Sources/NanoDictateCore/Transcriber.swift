@@ -762,9 +762,10 @@ extension Transcriber {
     let session = ProxyTransportSupport.makeSession(endpoint: endpoint, delegate: delegate)
     defer { session.finishTasksAndInvalidate() }
     var request = request
-    let requestTimeout =
-      request.timeoutInterval > 0 ? request.timeoutInterval : ProxyTransportSupport.connectTimeout
-    request.timeoutInterval = min(requestTimeout, ProxyTransportSupport.connectTimeout)
+    // Keep the caller's transfer budget (dictation: 20 s). The connect bound
+    // lives in `timeoutIntervalForRequest` of the session configuration and
+    // must not cap the whole request.
+    request.timeoutInterval = ProxyTransportSupport.requestTimeout(request)
     do {
       let (data, response): (Data, URLResponse)
       if let uploadFileURL {
@@ -810,18 +811,14 @@ extension Transcriber {
     }
   }
 
-  /// Distinct fail-closed errors for proxy responses: HTTP 407 is an
-  /// authentication failure, HTTP 5xx is an upstream/tunnel failure. Both
-  /// name the redacted proxy endpoint. Other statuses keep normal handling.
+  /// Distinct fail-closed error for a proxy response: HTTP 407 is an
+  /// authentication failure naming the redacted proxy endpoint. Other
+  /// statuses, including origin 5xx, keep normal handling: a server error is
+  /// a provider failure with its own retry/backoff semantics, not a proxy
+  /// tunnel failure.
   static func proxyResponseError(status: Int, endpoint: ProxyEndpoint) -> TranscribeError? {
-    if status == 407 {
-      return .http(407, ProxyTransportSupport.authenticationMessage(endpoint: endpoint))
-    }
-    if (500...599).contains(status) {
-      return .network(
-        "Proxy tunnel failure (HTTP \(status)) at \(endpoint.displayName)")
-    }
-    return nil
+    guard status == 407 else { return nil }
+    return .http(407, ProxyTransportSupport.authenticationMessage(endpoint: endpoint))
   }
 
   // MARK: - Upload preparation (extension keeps the main class body small)

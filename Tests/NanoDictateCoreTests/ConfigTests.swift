@@ -809,7 +809,10 @@ final class ConfigTests: XCTestCase {
     }
 
     @objc func testProxyTransportRejectsMalformedProxy() throws {
-        for value in ["not-a-proxy", "socks5://proxy.invalid:1080", "proxy.invalid:not-a-port"] {
+        for value in [
+            "not-a-proxy", "socks5://proxy.invalid:1080", "proxy.invalid:not-a-port",
+            "http://proxy host:8080", "http://[not-ipv6]:8080",
+        ] {
             let content = """
             transport = "proxy"
             http_proxy = "\(value)"
