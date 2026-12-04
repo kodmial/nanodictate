@@ -1136,6 +1136,24 @@ try {
                         ([bool]$realGuard.CheckNow()) 'the guard reported the test editor as not active'
                     Assert-True 'real low-level keyboard hook acknowledges the pre-insertion probe' `
                         ([bool]$realGuard.VerifyKeyboardHook(1000)) 'the real hook did not acknowledge the F24 probe'
+                    # The pre-Return probe succeeded; model Windows silently
+                    # removing the hook before the post-completion probe.
+                    $realGuard.SimulateKeyboardHookLossForTest()
+                    $hookLossDetected = $false
+                    $hookLossDeadline = [DateTime]::UtcNow.AddSeconds(5)
+                    while ([DateTime]::UtcNow -lt $hookLossDeadline) {
+                        if (-not [bool]$realGuard.VerifyKeyboardHook(100)) {
+                            $hookLossDetected = $true
+                            break
+                        }
+                        Start-Sleep -Milliseconds 50
+                    }
+                    Assert-True 'real foreground guard detects a keyboard hook removed during provider completion' `
+                        $hookLossDetected 'the guard still acknowledged a probe after its real hook was removed'
+                    Assert-True 'real foreground guard keeps the foreground lock after keyboard hook loss' `
+                        ([bool]$realGuard.ForegroundLocked) 'removing the real hook also released the foreground lock'
+                    Assert-True 'real foreground guard still observes the test editor after keyboard hook loss' `
+                        ([bool]$realGuard.CheckNow()) 'the guard lost the test editor when only its keyboard hook was removed'
                 } finally {
                     if ($null -ne $realGuard) {
                         $realGuard.Dispose()
@@ -1145,6 +1163,127 @@ try {
                     (-not [bool]$realGuard.ForegroundLocked) 'the guard still reports a held foreground lock'
                 Assert-True 'real foreground guard detects that its keyboard hook was removed' `
                     (-not [bool]$realGuard.VerifyKeyboardHook(100)) 'a disposed guard still acknowledged a hook probe'
+            }
+
+            # Simulate the harness being forcibly terminated while its real
+            # guard and kill-on-close job are active. The assigned child would
+            # write a marker shortly after the holder disappears, so the test
+            # only passes when the OS terminates that child first and no action
+            # can occur after the guard is lost.
+            if ($null -ne $guardWindow) {
+                $terminationFocused = Set-RealDictationForegroundWindow -Handle $guardWindow.Handle
+                Assert-True 'forced termination test can focus the guarded editor' `
+                    ([bool]$terminationFocused) 'SetForegroundWindow did not focus the test editor'
+                $terminationRoot = Join-Path $realInteropRoot 'forced-termination'
+                New-Item -ItemType Directory -Force -Path $terminationRoot | Out-Null
+                $terminationChildScript = Join-Path $terminationRoot 'agent.ps1'
+                $terminationHolderScript = Join-Path $terminationRoot 'holder.ps1'
+                $terminationPidFile = Join-Path $terminationRoot 'assigned.pid'
+                $terminationReadyFile = Join-Path $terminationRoot 'guard.ready'
+                $terminationMarker = Join-Path $terminationRoot 'agent-acted'
+                Set-Content -LiteralPath $terminationChildScript -Encoding utf8 -Value @'
+param([int]$ParentPid, [string]$Marker)
+$deadline = [DateTime]::UtcNow.AddSeconds(120)
+while ([DateTime]::UtcNow -lt $deadline) {
+    if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+        # Give the OS job teardown a short window; a surviving agent would
+        # still act well before a pending transcript insertion could be sent.
+        Start-Sleep -Milliseconds 50
+        Set-Content -LiteralPath $Marker -Value 'parent-exited-before-child-was-killed'
+        exit 0
+    }
+    Start-Sleep -Milliseconds 10
+}
+'@
+                Set-Content -LiteralPath $terminationHolderScript -Encoding utf8 -Value @'
+param(
+    [string]$ModulePath,
+    [string]$ChildScript,
+    [string]$PidFile,
+    [string]$ReadyFile,
+    [string]$MarkerFile,
+    [long]$TargetHandle,
+    [string]$TitlePattern
+)
+$ErrorActionPreference = 'Stop'
+Import-Module $ModulePath -Force
+$job = New-RealDictationAgentJob
+$child = Start-Process -FilePath (Get-Process -Id $PID).Path `
+    -ArgumentList @('-NoProfile', '-File', "`"$ChildScript`"", '-ParentPid', [string]$PID, '-Marker', "`"$MarkerFile`"") -PassThru
+$job.Assign([int]$child.Id)
+Set-Content -LiteralPath $PidFile -Value $child.Id
+$guard = New-RealDictationForegroundGuard -Handle $TargetHandle -TitlePattern $TitlePattern
+try {
+    $guard.Start()
+    if (-not [bool]$guard.ForegroundLocked) {
+        throw 'the holder guard did not acquire the foreground lock'
+    }
+    if (-not [bool]$guard.CheckNow()) {
+        throw 'the holder guard lost the test editor'
+    }
+    if (-not [bool]$guard.VerifyKeyboardHook(1000)) {
+        throw 'the holder guard hook did not acknowledge a probe'
+    }
+    Set-Content -LiteralPath $ReadyFile -Value 'ready'
+    Start-Sleep -Seconds 120
+} finally {
+    $job.Dispose()
+    $guard.Dispose()
+}
+'@
+                $terminationHolder = Start-Process -FilePath $pwshPath `
+                    -ArgumentList @('-NoProfile', '-File', "`"$terminationHolderScript`"",
+                        '-ModulePath', "`"$modulePath`"", '-ChildScript', "`"$terminationChildScript`"",
+                        '-PidFile', "`"$terminationPidFile`"", '-ReadyFile', "`"$terminationReadyFile`"",
+                        '-MarkerFile', "`"$terminationMarker`"", '-TargetHandle', [string]$guardWindow.Handle,
+                        '-TitlePattern', [string]([regex]::Escape($guardStem))) -PassThru
+                try {
+                    $terminationDeadline = [DateTime]::UtcNow.AddSeconds(30)
+                    while (-not (Test-Path -LiteralPath $terminationReadyFile -PathType Leaf) -and
+                        -not $terminationHolder.HasExited -and
+                        [DateTime]::UtcNow -lt $terminationDeadline) {
+                        Start-Sleep -Milliseconds 100
+                    }
+                    Assert-True 'forced termination test starts a real foreground guard and job' `
+                        (Test-Path -LiteralPath $terminationReadyFile -PathType Leaf) `
+                        'the holder did not confirm its real guard and job before the forced termination'
+                    $terminationChildPid = 0
+                    if (Test-Path -LiteralPath $terminationPidFile -PathType Leaf) {
+                        $terminationChildPid = [int](Get-Content -LiteralPath $terminationPidFile -Raw).Trim()
+                    }
+                    $terminationChildAlive = $terminationChildPid -gt 0 -and
+                        $null -ne (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)
+                    Assert-True 'forced termination test keeps an assigned agent under the guard' `
+                        $terminationChildAlive "assigned process $terminationChildPid is not running"
+                    if (-not $terminationHolder.HasExited) {
+                        Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
+                    }
+                    $null = $terminationHolder.WaitForExit(5000)
+                    $terminationChildGone = $false
+                    $terminationDeadline = [DateTime]::UtcNow.AddSeconds(10)
+                    while ([DateTime]::UtcNow -lt $terminationDeadline) {
+                        if ($terminationChildPid -le 0 -or
+                            $null -eq (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)) {
+                            $terminationChildGone = $true
+                            break
+                        }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    Assert-True 'forced termination of the harness kills the guarded agent' `
+                        $terminationChildGone "assigned process $terminationChildPid survived the forced holder termination"
+                    Start-Sleep -Milliseconds 500
+                    Assert-True 'the guarded agent cannot act after the guard holder is gone' `
+                        (-not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
+                        'the assigned agent wrote a marker after the guard holder was force-terminated'
+                    if (-not $terminationChildGone -and $terminationChildPid -gt 0) {
+                        Stop-Process -Id $terminationChildPid -Force -ErrorAction SilentlyContinue
+                    }
+                } finally {
+                    if (-not $terminationHolder.HasExited) {
+                        Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
+                    }
+                    $terminationHolder.Dispose()
+                }
             }
             $guardProcessIds = @()
             if ($null -ne $guardWindow) { $guardProcessIds += [int]$guardWindow.ProcessId }
@@ -2923,6 +3062,10 @@ Assert-Contains 'interop discards injected input when the target is no longer ac
     $interop 'return new IntPtr(1);'
 Assert-Contains 'interop probes the low-level keyboard hook for silent removal' `
     $interop 'VerifyKeyboardHook'
+Assert-Contains 'interop can model a hook removed during provider completion' `
+    $interop 'SimulateKeyboardHookLossForTest'
+Assert-Contains 'interop rejects a probe after its real keyboard hook is gone' `
+    $interop 'if (_keyboardHook == IntPtr.Zero)'
 Assert-Contains 'interop uses a harmless untranslated key for the hook probe' `
     $interop 'VkF24'
 Assert-Contains 'interop acknowledges the injected hook probe from the callback' `
@@ -2961,6 +3104,10 @@ Assert-Contains 'validation names the unverified state' $validation 'NOT VERIFIE
 Assert-Match 'validation states the current hosted evidence status' $validation 'no hosted real-dictation qualification run\s+has been observed'
 Assert-Contains 'validation records the default-branch dispatch blocker' $validation 'not found on the default branch'
 Assert-Contains 'validation does not call the registration blocker a runner limitation' $validation 'workflow-registration blocker'
+Assert-Contains 'validation documents the real hook-loss contract check' `
+    $validation 'silently removed hook during provider completion'
+Assert-Contains 'validation documents the forced-termination guard check' `
+    $validation 'an assigned child cannot act after the guard holder is gone'
 Assert-NotContains 'validation does not claim a passed hosted dictation run' $validation 'FULL E2E VERIFIED on'
 
 Write-Host ''

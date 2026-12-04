@@ -211,18 +211,25 @@ breaks the lock.
 The Windows contract-test step also exercises the real interop rather than only
 the stubbed guard and job used by the harness scenarios. It opens a unique test
 editor, focuses it, acquires the foreground lock with Notepad foreground, and
-requires the real low-level hook to acknowledge a probe. It also verifies that
-closing a kill-on-close job terminates its assigned child, including when the
-process holding the job is force-terminated. If the session has no interactive
-input desktop, the guard portion is skipped and the job portion still runs.
+requires the real low-level hook to acknowledge a probe. It then removes that
+real hook while the guard and lock stay active and requires the next probe to
+detect the loss, so a silently removed hook during provider completion cannot
+be mistaken for a healthy one. A separate holder process owns a real guard and a
+kill-on-close job with an assigned child that would record activity shortly
+after the holder disappears; force-terminating that holder must terminate the
+child before it can act, so no action can occur after the guard is gone. The
+check also verifies that closing a kill-on-close job terminates its assigned
+child during normal teardown. If the session has no interactive input desktop, the guard portion is
+skipped and the job-only portion still runs.
 
 If the graceful stop leaves a process behind, the harness
 terminates and closes the kill-on-close job while the guard is still active,
 then waits for every launched process to exit instead of relying on harness
 teardown ordering. If the harness itself is forcibly terminated, Windows
-closes the kill-on-close job handle with the process, so the agent cannot
-outlive the guard. The foreground is also rechecked synchronously after the
-desktop and tab inspections and immediately before Return. Close other
+closes the kill-on-close job handle with the process, and the real interop
+test proves that an assigned child cannot act after the guard holder is gone.
+The foreground is also rechecked synchronously after the desktop and tab
+inspections and immediately before Return. Close other
 applications and close other Notepad tabs, or use a dedicated Windows session,
 for a local full run.
 

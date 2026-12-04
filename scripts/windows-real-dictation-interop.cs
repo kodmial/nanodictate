@@ -109,6 +109,7 @@ namespace NanoDictate.RealDictation
         private int _probeSequence;
         private int _probeAcknowledged;
         private Exception _error;
+        private const int DropKeyboardHookMessage = 0x8000 + 1;
 
         public ForegroundGuard(long targetHandle, string titlePattern)
         {
@@ -205,6 +206,10 @@ namespace NanoDictate.RealDictation
             {
                 return false;
             }
+            if (_keyboardHook == IntPtr.Zero)
+            {
+                return false;
+            }
             if (Error != null)
             {
                 return false;
@@ -228,6 +233,27 @@ namespace NanoDictate.RealDictation
                 Thread.Sleep(5);
             }
             return false;
+        }
+
+        /// <summary>
+        /// Test seam that models Windows silently removing the low-level hook
+        /// without disposing the guard. The hook is removed on the guard thread
+        /// while the guard object and foreground lock stay active, so the
+        /// contract test can prove a mid-completion probe detects the loss
+        /// instead of trusting the object state.
+        /// </summary>
+        public void SimulateKeyboardHookLossForTest()
+        {
+            if (_disposed || _threadId == 0)
+            {
+                return;
+            }
+            if (!Native.PostThreadMessage(
+                    _threadId, DropKeyboardHookMessage, IntPtr.Zero, IntPtr.Zero))
+            {
+                throw new Win32Exception(
+                    Marshal.GetLastWin32Error(), "PostThreadMessage failed");
+            }
         }
 
         private void Run()
@@ -260,6 +286,15 @@ namespace NanoDictate.RealDictation
                 Native.Message message;
                 while (!_disposed && Native.GetMessage(out message, IntPtr.Zero, 0, 0) > 0)
                 {
+                    if (message.Value == DropKeyboardHookMessage)
+                    {
+                        if (_keyboardHook != IntPtr.Zero)
+                        {
+                            Native.UnhookWindowsHookEx(_keyboardHook);
+                            _keyboardHook = IntPtr.Zero;
+                        }
+                        continue;
+                    }
                     Native.TranslateMessage(ref message);
                     Native.DispatchMessage(ref message);
                 }
