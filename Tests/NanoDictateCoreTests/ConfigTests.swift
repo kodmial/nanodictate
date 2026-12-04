@@ -1827,4 +1827,32 @@ final class ConfigTests: XCTestCase {
             }
         }
     }
+
+    @objc func testParseProvidersOnlySkipsProxyValidationOnRawRoot() throws {
+        // Regression: providers-only parsing must not validate the RAW root.
+        // The full parse resolves the active provider and fills the root
+        // http_proxy; validating the unresolved root would throw
+        // .proxyTransportRequiresProxy and break `nanodictate providers`,
+        // `provider show`/`provider use`, ProviderStore.loadProviders and the
+        // agent provider menu (which swallows the error with `try?`).
+        let content = """
+        active_provider = "primary"
+        transport = "proxy"
+        http_proxy = ""
+
+        [providers.primary]
+        base_url = "https://a.example/v1"
+        model = "m"
+        api_key = "k"
+        http_proxy = "proxy.invalid:8080"
+        """
+        let fullConfig = try AppConfig.parse(content)
+        XCTAssertEqual(
+            fullConfig.httpProxy, "proxy.invalid:8080",
+            "full parse resolves the active provider and accepts this shape")
+        let (activeProvider, providers) = try AppConfig.parseProvidersOnly(content)
+        XCTAssertEqual(activeProvider, "primary")
+        XCTAssertEqual(providers.map(\.id), ["primary"])
+        XCTAssertEqual(providers.first?.httpProxy, "proxy.invalid:8080")
+    }
 }

@@ -138,10 +138,13 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
 
   /// Internal seam for tests: reuse a session with stubbed responses while
   /// exercising the proxied response path.
-  init(session: URLSession, proxyEndpoint: ProxyEndpoint) {
+  init(
+    session: URLSession, proxyEndpoint: ProxyEndpoint,
+    proxyDelegate: ProxyAuthenticationDelegate? = nil
+  ) {
     self.session = session
     self.proxyEndpoint = proxyEndpoint
-    self.proxyDelegate = nil
+    self.proxyDelegate = proxyDelegate
   }
 
   deinit {
@@ -179,10 +182,18 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
       do {
         (data, response) = try await session.data(for: request, delegate: requestDelegate)
       } catch {
+        // A proxy challenge may be delivered at task level (request delegate)
+        // or at session level (session delegate, some Foundation versions).
+        // Either observation means the CONNECT proxy asked for credentials,
+        // so a 407 must be reported as authentication, not a retryable
+        // connection error.
+        let challenged =
+          requestDelegate.didReceiveProxyChallenge
+          || (proxyDelegate?.didReceiveProxyChallenge ?? false)
         guard
           let failure = ProxyTransportSupport.failure(
             error: error, endpoint: proxyEndpoint,
-            proxyAuthenticationChallenged: requestDelegate.didReceiveProxyChallenge)
+            proxyAuthenticationChallenged: challenged)
         else {
           throw error
         }

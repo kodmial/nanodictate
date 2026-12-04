@@ -1046,11 +1046,6 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
     let response: BatchHTTPResponse
     do {
       response = try await transport.send(request: prepared.request)
-    } catch let batchError as BatchHTTPError {
-      // Keep the transport's own classification (status, Retry-After):
-      // wrapping it as .network would lose the non-retryable 4xx/auth
-      // decision. Origin 5xx stay normal provider responses here.
-      throw batchError
     } catch {
       throw BatchHTTPError.network(error.localizedDescription)
     }

@@ -165,7 +165,7 @@ public protocol HTTPTransport: AnyObject {
 
 /// HTTP response of an STT request (status + body + headers) — internal
 /// transcriber type; the public contract (HTTPTransport.send) stays a tuple.
-private struct STTHTTPResponse {
+struct STTHTTPResponse {
   let status: Int
   let body: Data
   let headers: [String: String]
@@ -311,6 +311,11 @@ public final class Transcriber {
   /// Factory for the realtime WebSocket transport (one session per dictation).
   /// nil — production `URLSessionWebSocketTransport`; tests inject a mock.
   private let realtimeTransportFactory: (() -> any RealtimeTransport)?
+  /// Test seam for the forward-proxy branch: builds the CONNECT session so
+  /// tests can install a `URLProtocol` stub and observe the real proxied
+  /// send. nil — production builds it via `ProxyTransportSupport`.
+  var proxySessionFactory:
+    ((ProxyEndpoint, ProxyAuthenticationDelegate, TimeInterval) -> URLSession)?
   /// Contextual biasing (reusable vocabulary + extra language hints from
   /// config `vocabulary` / `extra_languages`). Gated per model profile in
   /// ProviderRequestBuilder.plan; empty = previous behavior.
@@ -768,8 +773,10 @@ extension Transcriber {
     // outlive 15 s (a request-level interval would otherwise override the
     // session bound).
     let resourceTimeout = ProxyTransportSupport.requestTimeout(request)
-    let session = ProxyTransportSupport.makeSession(
-      endpoint: endpoint, delegate: delegate, resourceTimeout: resourceTimeout)
+    let session =
+      proxySessionFactory?(endpoint, delegate, resourceTimeout)
+      ?? ProxyTransportSupport.makeSession(
+        endpoint: endpoint, delegate: delegate, resourceTimeout: resourceTimeout)
     defer { session.finishTasksAndInvalidate() }
     let request = ProxyTransportSupport.connectBoundedRequest(request)
     do {
@@ -942,6 +949,16 @@ extension Transcriber {
     }
     let parsed = try RustEngine.parseTranscriptResponse(body: body, path: transcriptPath)
     return TranscriptionResult(text: parsed.text, rawData: body, words: parsed.words)
+  }
+
+  /// Test seam: one send through the regular `send` pipeline (including the
+  /// forward-proxy branch) exposed so tests can assert the proxied
+  /// status/body/headers and the mapped errors without the retry wrapper.
+  /// Not used in production.
+  func sendForTesting(request: URLRequest, uploadFileURL: URL? = nil) async throws
+    -> STTHTTPResponse
+  {  // swiftlint:disable:this opening_brace
+    try await send(request: request, uploadFileURL: uploadFileURL)
   }
 }
 

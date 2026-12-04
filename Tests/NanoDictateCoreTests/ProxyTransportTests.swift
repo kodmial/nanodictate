@@ -15,11 +15,54 @@ private final class BatchResponseURLProtocol: URLProtocol {
     static var status = 200
     static var headers: [String: String] = [:]
     static var body = Data()
+    static var error: Error?
+    static var lastRequest: URLRequest?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        Self.lastRequest = request
+        if let error = Self.error {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
+        guard let url = request.url,
+            let response = HTTPURLResponse(
+                url: url, statusCode: Self.status, httpVersion: "HTTP/1.1",
+                headerFields: Self.headers)
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Stubs the session used by the Transcriber forward-proxy branch: the real
+/// `sendViaForwardProxy` runs, but the CONNECT session is replaced with a
+/// `URLProtocol` so the proxied success/error paths are observable without
+/// network. Mirrors `BatchResponseURLProtocol`.
+private final class ProxyStubURLProtocol: URLProtocol {
+    static var status = 200
+    static var headers: [String: String] = [:]
+    static var body = Data()
+    static var error: Error?
+    static var lastRequest: URLRequest?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lastRequest = request
+        if let error = Self.error {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
         guard let url = request.url,
             let response = HTTPURLResponse(
                 url: url, statusCode: Self.status, httpVersion: "HTTP/1.1",
@@ -97,6 +140,16 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertTrue(ProxyEndpoint.isValidHost("proxy.example.com.", isBracketed: false))
         XCTAssertFalse(ProxyEndpoint.isValidHost(".", isBracketed: false))
         XCTAssertFalse(ProxyEndpoint.isValidHost("proxy.example.com..", isBracketed: false))
+    }
+
+    @objc func testProxyEndpointRejectsDoubleTrailingDot() {
+        // `parse` and `isValidHost` each strip one trailing dot; without a
+        // guard `proxy.example.com..` would lose one in each and be accepted.
+        XCTAssertThrowsError(
+            try ProxyEndpoint.parse("proxy.example.com..:8080")
+        ) { error in
+            XCTAssertEqual(error as? ProxyEndpointParseError, .invalid)
+        }
     }
 
     @objc func testProxyEndpointRejectsSignedPort() {
@@ -369,6 +422,40 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertEqual(transport.configuredResourceTimeout, 45)
     }
 
+    @objc func testBatchTransportSubmitsConnectBoundedRequest() {
+        BatchResponseURLProtocol.lastRequest = nil
+        BatchResponseURLProtocol.status = 200
+        BatchResponseURLProtocol.body = Data("ok".utf8)
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BatchResponseURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let transport = URLSessionBatchTransport(
+            session: session,
+            proxyEndpoint: ProxyEndpoint(host: "proxy.invalid", port: 8080))
+
+        runAsync("testBatchConnectBounded") {
+            // A large transfer budget must be capped at the CONNECT bound so a
+            // silent tunnel cannot stall a chunk for the whole budget.
+            var longBudget = URLRequest(url: URL(string: "https://api.example/v1")!)
+            longBudget.timeoutInterval = 120
+            _ = try await transport.send(request: longBudget)
+            XCTAssertEqual(
+                BatchResponseURLProtocol.lastRequest?.timeoutInterval,
+                ProxyTransportSupport.connectTimeout,
+                "proxied send must submit min(budget, connectTimeout)")
+
+            // A budget below the bound is preserved as-is.
+            var shortBudget = URLRequest(url: URL(string: "https://api.example/v2")!)
+            shortBudget.timeoutInterval = 5
+            _ = try await transport.send(request: shortBudget)
+            XCTAssertEqual(
+                BatchResponseURLProtocol.lastRequest?.timeoutInterval, 5,
+                "a budget below the CONNECT bound must be preserved")
+        }
+        session.finishTasksAndInvalidate()
+    }
+
     @objc func testBatchProxyAuthFailureBecomes407Response() {
         let message = "Proxy authentication failed at proxy.invalid:8080"
         let response = URLSessionBatchTransport.proxyFailureResponse(.authentication(message))
@@ -419,6 +506,63 @@ final class ProxyTransportTests: XCTestCase {
         let tunnel = URLSessionBatchTransport.proxyFailureError(
             .tunnel("Proxy tunnel failure at proxy.invalid:8080"))
         XCTAssertEqual((tunnel as? URLError)?.code, .cannotConnectToHost)
+    }
+
+    @objc func testBatchSessionLevelProxyChallengeBecomes407() {
+        // Some Foundation versions deliver the proxy challenge on the session
+        // delegate instead of the per-request delegate. That observation must
+        // still turn a failed CONNECT into a non-retryable 407.
+        BatchResponseURLProtocol.error = NSError(domain: "kCFErrorDomainCFNetwork", code: 310)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BatchResponseURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let proxyDelegate = ProxyAuthenticationDelegate(username: "alice", password: "secret")
+        // Session-level challenge: no task identifier is recorded.
+        proxyDelegate.urlSession(session, didReceive: makeProxyChallenge()) { _, _ in }
+        XCTAssertTrue(proxyDelegate.didReceiveProxyChallenge)
+
+        let transport = URLSessionBatchTransport(
+            session: session,
+            proxyEndpoint: ProxyEndpoint(host: "proxy.invalid", port: 8080),
+            proxyDelegate: proxyDelegate)
+
+        runAsync("testBatchSessionChallenge") {
+            let response = try await transport.send(
+                request: URLRequest(url: URL(string: "https://api.example/v1")!))
+            XCTAssertEqual(response.status, 407, "a challenged CONNECT must be non-retryable auth")
+            let body = String(decoding: response.body, as: UTF8.self)
+            XCTAssertTrue(body.contains("proxy.invalid:8080"))
+            XCTAssertFalse(body.contains("secret"), "credentials must never leak")
+        }
+        session.finishTasksAndInvalidate()
+        BatchResponseURLProtocol.error = nil
+    }
+
+    @objc func testBatchUnchallengedTunnelErrorStaysRetryable() {
+        // Control: without an observed challenge the same CFNetwork error is a
+        // retryable connection failure, not authentication.
+        BatchResponseURLProtocol.error = NSError(domain: "kCFErrorDomainCFNetwork", code: 310)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BatchResponseURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let transport = URLSessionBatchTransport(
+            session: session,
+            proxyEndpoint: ProxyEndpoint(host: "proxy.invalid", port: 8080))
+
+        runAsync("testBatchUnchallengedTunnel") {
+            do {
+                _ = try await transport.send(
+                    request: URLRequest(url: URL(string: "https://api.example/v1")!))
+                XCTFail("Expected a connection failure")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .cannotConnectToHost)
+                XCTAssertTrue(
+                    error.localizedDescription.contains("proxy.invalid:8080"),
+                    "the connected proxy must still be named")
+            }
+        }
+        session.finishTasksAndInvalidate()
+        BatchResponseURLProtocol.error = nil
     }
 
     // MARK: - Proxy authentication
@@ -878,7 +1022,175 @@ final class ProxyTransportTests: XCTestCase {
         }
     }
 
-    @objc func testOrigin407IsNotRelabeledAsProxyAuthFailure() {
+    private func makeStubbedProxyTranscriber(
+    onDelegate: ((ProxyAuthenticationDelegate) -> Void)? = nil
+  ) -> Transcriber {
+    let transcriber = Transcriber(
+      baseURL: "https://api.example/v1/audio/transcriptions",
+      model: "gigaam-v3",
+      apiKey: "test-key",
+      transportKind: "proxy",
+      networkChecker: { true },
+      httpProxy: "proxy.invalid:8080",
+      proxyUser: "alice",
+      proxyPassword: "secret",
+      adapterID: "gigaam",
+      retrySleep: { _ in }
+    )
+    transcriber.proxySessionFactory = { _, delegate, _ in
+      onDelegate?(delegate)
+      let configuration = URLSessionConfiguration.ephemeral
+      configuration.protocolClasses = [ProxyStubURLProtocol.self]
+      return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+    return transcriber
+  }
+
+  private func proxyTestRequest(timeout: TimeInterval = 20) -> URLRequest {
+    var request = URLRequest(url: URL(string: "https://api.example/v1/audio/transcriptions")!)
+    request.httpMethod = "POST"
+    request.timeoutInterval = timeout
+    return request
+  }
+
+  private func resetProxyStub(
+    status: Int = 200, body: Data = Data(), error: Error? = nil
+  ) {
+    ProxyStubURLProtocol.status = status
+    ProxyStubURLProtocol.headers = [:]
+    ProxyStubURLProtocol.body = body
+    ProxyStubURLProtocol.error = error
+    ProxyStubURLProtocol.lastRequest = nil
+  }
+
+  @objc func testProxiedSendSucceedsThroughForwardProxy() {
+    resetProxyStub(
+      status: 200, body: Data(#"{"text":"hello"}"#.utf8))
+    ProxyStubURLProtocol.headers = ["Content-Type": "application/json"]
+    var captured: ProxyAuthenticationDelegate?
+    let transcriber = makeStubbedProxyTranscriber { captured = $0 }
+
+    runAsync("testProxiedSendSuccess") {
+      let response = try await transcriber.sendForTesting(request: self.proxyTestRequest())
+      XCTAssertEqual(response.status, 200)
+      XCTAssertEqual(response.body, Data(#"{"text":"hello"}"#.utf8))
+      XCTAssertEqual(response.headers["Content-Type"], "application/json")
+    }
+    XCTAssertNotNil(captured, "the proxied branch must create a challenge delegate")
+    XCTAssertEqual(
+      ProxyStubURLProtocol.lastRequest?.url?.absoluteString,
+      "https://api.example/v1/audio/transcriptions",
+      "the CONNECT proxy must not rewrite the request URL")
+    XCTAssertEqual(
+      ProxyStubURLProtocol.lastRequest?.timeoutInterval,
+      ProxyTransportSupport.connectTimeout,
+      "the proxied request must keep the CONNECT bound")
+  }
+
+  @objc func testProxied407WithObservedChallengeIsAuthenticationFailure() {
+    resetProxyStub(status: 407, body: Data("proxy says 407".utf8))
+    let request = proxyTestRequest()
+    let transcriber = makeStubbedProxyTranscriber { delegate in
+      // Record the challenge on the real delegate the send will use; the
+      // factory is invoked when the proxied send starts.
+      delegate.urlSession(
+        URLSession.shared,
+        task: URLSession.shared.dataTask(with: request),
+        didReceive: self.makeProxyChallenge()
+      ) { _, _ in }
+    }
+
+    runAsync("testProxied407") {
+      do {
+        _ = try await transcriber.sendForTesting(request: request)
+        XCTFail("A challenged 407 must be a proxy-authentication failure")
+      } catch let error as TranscribeError {
+        guard case .http(let code, let message) = error else {
+          XCTFail("Expected .http(407), got \(error)")
+          return
+        }
+        XCTAssertEqual(code, 407)
+        XCTAssertTrue(message.contains("proxy.invalid:8080"))
+        XCTAssertFalse(message.contains("secret"), "credentials must never leak")
+      }
+    }
+  }
+
+  @objc func testProxiedSendMapsTunnelErrorToAuthenticationWhenChallenged() {
+    // A failed CONNECT is reported by CFNetwork as error 310, which alone
+    // looks like a retryable connection error; the observed challenge must
+    // reclassify it as authentication.
+    resetProxyStub(error: NSError(domain: "kCFErrorDomainCFNetwork", code: 310))
+    let request = proxyTestRequest()
+    let transcriber = makeStubbedProxyTranscriber { delegate in
+      delegate.urlSession(
+        URLSession.shared,
+        task: URLSession.shared.dataTask(with: request),
+        didReceive: self.makeProxyChallenge()
+      ) { _, _ in }
+    }
+
+    runAsync("testProxiedTunnelAuth") {
+      do {
+        _ = try await transcriber.sendForTesting(request: request)
+        XCTFail("Expected proxy authentication failure")
+      } catch let error as TranscribeError {
+        guard case .http(let code, let message) = error else {
+          XCTFail("Expected .http(407), got \(error)")
+          return
+        }
+        XCTAssertEqual(code, 407)
+        XCTAssertTrue(message.contains("authentication"))
+      }
+    }
+  }
+
+  @objc func testProxiedTimeoutKeepsEndpointAndCode() {
+    resetProxyStub(error: URLError(.timedOut))
+    let transcriber = makeStubbedProxyTranscriber()
+    runAsync("testProxiedTimeout") {
+      do {
+        _ = try await transcriber.sendForTesting(request: self.proxyTestRequest())
+        XCTFail("Expected a timeout")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .timedOut)
+        XCTAssertTrue(ProxyTransportSupport.isProxyFailure(error))
+        XCTAssertTrue(error.localizedDescription.contains("proxy.invalid:8080"))
+      }
+    }
+  }
+
+  @objc func testProxiedTLSErrorKeepsEndpointAndCode() {
+    resetProxyStub(error: URLError(.secureConnectionFailed))
+    let transcriber = makeStubbedProxyTranscriber()
+    runAsync("testProxiedTLS") {
+      do {
+        _ = try await transcriber.sendForTesting(request: self.proxyTestRequest())
+        XCTFail("Expected a TLS failure")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .secureConnectionFailed)
+        XCTAssertTrue(ProxyTransportSupport.isProxyFailure(error))
+        XCTAssertTrue(error.localizedDescription.contains("proxy.invalid:8080"))
+      }
+    }
+  }
+
+  @objc func testProxiedConnectionErrorKeepsEndpointAndCode() {
+    resetProxyStub(error: URLError(.cannotConnectToHost))
+    let transcriber = makeStubbedProxyTranscriber()
+    runAsync("testProxiedConnect") {
+      do {
+        _ = try await transcriber.sendForTesting(request: self.proxyTestRequest())
+        XCTFail("Expected a connection failure")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .cannotConnectToHost)
+        XCTAssertTrue(ProxyTransportSupport.isProxyFailure(error))
+        XCTAssertTrue(error.localizedDescription.contains("proxy.invalid:8080"))
+      }
+    }
+  }
+
+  @objc func testOrigin407IsNotRelabeledAsProxyAuthFailure() {
         // An injected transport cannot observe a proxy challenge, so a 407
         // from it is an origin response: it must keep the provider body and
         // must not be relabeled as proxy authentication.

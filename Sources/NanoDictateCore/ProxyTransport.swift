@@ -108,6 +108,12 @@ public struct ProxyEndpoint: Equatable {
     // store the canonical form without the dot.
     var canonicalHost = host
     if !isBracketedHost, canonicalHost.hasSuffix(".") {
+      // At most one trailing dot. `isValidHost` also strips one, so without
+      // this guard `host..` would lose a dot here and another there and be
+      // accepted as `host`.
+      guard !canonicalHost.hasSuffix("..") else {
+        throw ProxyEndpointParseError.invalid
+      }
       canonicalHost.removeLast()
     }
     // Ports are unsigned decimal digits only: `Int("+8080")` would otherwise

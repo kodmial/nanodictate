@@ -926,10 +926,15 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
     // parse site alone. Runs on the EFFECTIVE config — after active-provider
     // resolution — so an empty provider field inherits exactly the value the
     // runtime builders use (post-`apply` root), never the raw root.
+    // Validate only the RESOLVED config. `parseProvidersOnly` skips provider
+    // resolution, so its root still holds the raw values; validating that raw
+    // root would reject a config whose active provider supplies `http_proxy`
+    // (the full parse accepts it after `apply`). Providers-only callers do not
+    // build transports, so transport validation belongs to the full parse.
     if resolveProvider {
       try resolveActiveProvider(in: &config, legacySTTKeysSeen: legacySTTKeysSeen)
+      try validateProxyTransports(in: config)
     }
-    try validateProxyTransports(in: config)
     return config
   }
 
