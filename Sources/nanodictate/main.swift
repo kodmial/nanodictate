@@ -1010,6 +1010,9 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
         batchHTTPProxy, username: batchProxyUser, password: batchProxyPassword)
     } catch {
       eprint(String(format: L10n.tr("cli.flag.configload"), "\(error)"))
+      if let tempWav = tempWavURL {
+        try? fileManager.removeItem(at: tempWav)
+      }
       return 1
     }
     transport = URLSessionBatchTransport(proxy: endpoint)

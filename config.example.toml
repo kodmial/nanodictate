@@ -74,9 +74,11 @@ api_key = ""
 # proxy_password = ""
 #
 # [providers.forward-proxy]
-# name = "Forward Proxy example"
-# base_url = ""
-# model = ""
+# name = "Groq via forward proxy"
+# # Custom section ids have no adapter defaults, so base_url and model must be
+# # set to the real HTTPS STT endpoint they route through the proxy.
+# base_url = "https://api.groq.com/openai/v1/audio/transcriptions"
+# model = "whisper-large-v3"
 # api_key = ""
 # # Real HTTPS-over-CONNECT forward proxy (fail-closed). http_proxy accepts
 # # host:port or http://host:port; https:// is a configuration error.
@@ -84,6 +86,8 @@ api_key = ""
 # http_proxy = "proxy.example.com:8080"
 # proxy_user = ""
 # proxy_password = ""
+# # Select this provider for dictation with active_provider = "forward-proxy";
+# # for batch, pass --provider forward-proxy (or set active_provider).
 #
 # [providers.gateway-provider]
 # name = "Gateway example"
