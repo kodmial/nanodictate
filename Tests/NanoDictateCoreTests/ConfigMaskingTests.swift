@@ -110,4 +110,52 @@ final class ConfigMaskingTests: XCTestCase {
             """
         )
     }
+
+    // MARK: - http_proxy userinfo (CONNECT-креды)
+
+    @objc func testMasksUserinfoInRootHTTPProxy() {
+        let masked = AppConfig.maskFileSecrets(
+            in: #"http_proxy = "http://embedded:secret@proxy.example.com:8080""#)
+        XCTAssertEqual(masked, #"http_proxy = "http://***@proxy.example.com:8080""#)
+        XCTAssertFalse(masked.contains("embedded"))
+        XCTAssertFalse(masked.contains("secret"))
+        XCTAssertTrue(masked.contains("proxy.example.com:8080"), "host/port must stay visible")
+    }
+
+    @objc func testMasksUserinfoInProviderSectionHTTPProxy() {
+        let input = """
+        [providers.groq]
+        http_proxy = "embedded:secret@proxy.example.com:8080"
+        proxy_password = "section-secret"
+        """
+        let masked = AppConfig.maskFileSecrets(in: input)
+        XCTAssertEqual(
+            masked,
+            """
+            [providers.groq]
+            http_proxy = "***@proxy.example.com:8080"
+            proxy_password = "sect***cret"
+            """)
+        XCTAssertFalse(masked.contains("secret@proxy"))
+        XCTAssertFalse(masked.contains("section-secret"))
+    }
+
+    @objc func testHTTPProxyWithoutUserinfoStaysUnchanged() {
+        let input = """
+        http_proxy = "proxy.example.com:8080"
+        """
+        XCTAssertEqual(AppConfig.maskFileSecrets(in: input), input)
+    }
+
+    @objc func testMaskProxyUserinfoHandlesSchemeAndBareForms() {
+        XCTAssertEqual(
+            AppConfig.maskProxyUserinfo("http://user:pass@host:8080"),
+            "http://***@host:8080")
+        XCTAssertEqual(
+            AppConfig.maskProxyUserinfo("user:pass@host:8080"), "***@host:8080")
+        XCTAssertEqual(
+            AppConfig.maskProxyUserinfo("http://@host:8080"), "http://***@host:8080")
+        XCTAssertEqual(
+            AppConfig.maskProxyUserinfo("host:8080"), "host:8080")
+    }
 }

@@ -1455,18 +1455,24 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
     return "\(head)***\(tail)"
   }
 
-  /// Маскирует секреты в сыром тексте конфиг-файла: значения api_key /
-  /// proxy_key / proxy_password в кавычках заменяются маской из
-  /// `maskSecret` (первые 4 + "***" + последние 4). Пустые значения
-  /// остаются пустыми. Переехало из CLI (main.swift) — чистая функция,
-  /// покрыта тестами.
+  /// Masks secrets in the raw config text: quoted values of api_key /
+  /// proxy_key / proxy_password are replaced with the `maskSecret` mask
+  /// (first 4 + "***" + last 4); empty values stay empty. The userinfo
+  /// (`user:pass@`) of `http_proxy` (root and provider sections) is masked
+  /// too: a proxy URL can carry CONNECT credentials, and they must not leak
+  /// through `config show --show-file` even when `proxy_password` is already
+  /// masked. Host and port stay visible and the line shape is kept. Moved
+  /// here from the CLI (main.swift) as a pure, tested function.
   public static func maskFileSecrets(in content: String) -> String {
     var lines: [String] = []
     for line in content.components(separatedBy: .newlines) {
       let key =
         line.split(separator: "=", maxSplits: 1).first
         .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-      if key == "api_key" || key == "proxy_key" || key == "proxy_password",
+      let isSecretKey =
+        key == "api_key" || key == "proxy_key" || key == "proxy_password"
+      let isProxyKey = key == "http_proxy" || key == "https_proxy"
+      if isSecretKey || isProxyKey,
         let eqIndex = line.firstIndex(of: "="),
         let open = line[line.index(after: eqIndex)...].firstIndex(of: "\""),
         let close = line[line.index(after: open)...].firstIndex(of: "\"")
@@ -1474,12 +1480,30 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
         let prefix = String(line[..<open])
         let value = String(line[line.index(after: open)..<close])
         let suffix = String(line[line.index(after: close)...])
-        let masked = value.isEmpty ? "" : AppConfig.maskSecret(value)
+        let masked: String
+        if isSecretKey {
+          masked = value.isEmpty ? "" : AppConfig.maskSecret(value)
+        } else {
+          masked = AppConfig.maskProxyUserinfo(value)
+        }
         lines.append("\(prefix)\"\(masked)\"\(suffix)")
       } else {
         lines.append(line)
       }
     }
     return lines.joined(separator: "\n")
+  }
+
+  /// Masks the userinfo (`user:pass@`) inside an `http_proxy` value while
+  /// keeping the scheme, host and port visible. A value without `@` is
+  /// returned unchanged: host:port is not a secret. Empty userinfo
+  /// (`http://@host`) is hidden too.
+  static func maskProxyUserinfo(_ value: String) -> String {
+    guard let atIndex = value.lastIndex(of: "@") else { return value }
+    var scheme = ""
+    if let schemeRange = value.range(of: "://"), schemeRange.upperBound <= atIndex {
+      scheme = String(value[..<schemeRange.upperBound])
+    }
+    return scheme + "***" + String(value[atIndex...])
   }
 }  // swiftlint:disable:this file_length

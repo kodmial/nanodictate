@@ -117,20 +117,84 @@ public struct ProxyEndpoint: Equatable {
     )
   }
 
-  /// Reject malformed authorities at parse time. A bracketed host must be an
-  /// IPv6 literal (hex digits, colons and embedded IPv4 dots, at least one
-  /// colon); an unbracketed host must be a DNS name or IPv4 address (ASCII
-  /// letters, digits, hyphens and dots). Spaces and other punctuation fail
-  /// closed instead of reaching `AppConfig`.
+  /// Reject malformed authorities at parse time. A bracketed host must be a
+  /// structurally valid IPv6 literal (including the embedded-IPv4 form); an
+  /// unbracketed host must be a DNS name or IPv4 address with valid label
+  /// shape (no empty labels, no leading/trailing hyphen, length limits).
+  /// Spaces and other punctuation fail closed instead of reaching
+  /// `AppConfig`.
   static func isValidHost(_ host: String, isBracketed: Bool) -> Bool {
     if isBracketed {
-      guard host.contains(":") else { return false }
-      let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF:.")
-      return host.rangeOfCharacter(from: allowed.inverted) == nil
+      return isValidIPv6Literal(host)
     }
-    let allowed = CharacterSet(
-      charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")
-    return host.rangeOfCharacter(from: allowed.inverted) == nil
+    guard !host.isEmpty, host.count <= 253 else { return false }
+    // Dotted-quad: validate the octet range instead of accepting arbitrary
+    // digit labels ("999.1.1.1" is not a host).
+    if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+      return isValidIPv4Literal(host)
+    }
+    let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard !labels.isEmpty else { return false }
+    for label in labels {
+      guard (1...63).contains(label.count) else { return false }
+      guard label.first != "-", label.last != "-" else { return false }
+      let allowed = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+      guard label.rangeOfCharacter(from: allowed.inverted) == nil else { return false }
+    }
+    return true
+  }
+
+  /// Dotted-quad IPv4 literal: exactly four decimal octets in 0...255.
+  static func isValidIPv4Literal(_ host: String) -> Bool {
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    for part in parts {
+      guard (1...3).contains(part.count), part.allSatisfy({ $0.isNumber }),
+        let value = Int(part), (0...255).contains(value)
+      else { return false }
+    }
+    return true
+  }
+
+  /// Structurally valid IPv6 literal: hex groups (1...4 digits) separated by
+  /// single colons, at most one `::` compression, at most 8 groups, and an
+  /// optional embedded IPv4 tail (which counts as two groups).
+  static func isValidIPv6Literal(_ host: String) -> Bool {
+    guard host.contains(":") else { return false }
+    let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF:.")
+    guard host.rangeOfCharacter(from: allowed.inverted) == nil else { return false }
+
+    // Normalize an embedded IPv4 tail to two hex groups so the group-count
+    // rules stay uniform: `::ffff:192.168.0.1` -> `::ffff:0:0`.
+    var text = host
+    if let lastColon = text.lastIndex(of: ":") {
+      let tail = String(text[text.index(after: lastColon)...])
+      if tail.contains(".") {
+        guard isValidIPv4Literal(tail) else { return false }
+        text = String(text[...lastColon]) + "0:0"
+      }
+    }
+
+    let compressedParts = text.components(separatedBy: "::")
+    guard compressedParts.count <= 2 else { return false }
+    func groups(_ value: String) -> [String] {
+      value.isEmpty
+        ? [] : value.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+    }
+    let left = groups(compressedParts[0])
+    let right = compressedParts.count == 2 ? groups(compressedParts[1]) : []
+    guard
+      left.allSatisfy({ (1...4).contains($0.count) && $0.allSatisfy(\.isHexDigit) }),
+      right.allSatisfy({ (1...4).contains($0.count) && $0.allSatisfy(\.isHexDigit) })
+    else { return false }
+    let total = left.count + right.count
+    if compressedParts.count == 2 {
+      // `::` compresses at least one group, so the explicit groups must be
+      // fewer than eight and the compression must not be empty-invalid.
+      return total < 8
+    }
+    return total == 8
   }
 }
 
@@ -174,6 +238,23 @@ extension ProxyEndpointParseError: CustomStringConvertible {
 /// Both the regular `Transcriber` path and the batch path use this type so
 /// their proxy behaviour cannot drift.
 public enum ProxyTransportSupport {
+  /// `userInfo` marker set on every `URLError` produced from a classified
+  /// proxy failure. Callers use it to keep the endpoint-naming description
+  /// (e.g. a proxied dictation timeout) instead of replacing it with a
+  /// generic message.
+  public static let failureUserInfoKey = "NanoDictateProxyFailure"
+
+  /// True when the error came from `failure(error:endpoint:...)` mapping
+  /// rather than the origin/direct network path.
+  public static func isProxyFailure(_ error: Error) -> Bool {
+    (error as NSError).userInfo[failureUserInfoKey] != nil
+  }
+
+  /// `userInfo` for a mapped proxy failure: localized message plus the
+  /// marker. Keeps the original `URLError.Code` (timeout/TLS/connect) intact.
+  static func failureUserInfo(_ message: String) -> [String: Any] {
+    [NSLocalizedDescriptionKey: message, failureUserInfoKey: true]
+  }
   /// Upper bound of a proxy connection attempt (seconds): the request-level
   /// idle limit used by `URLSession`. A connect timeout surfaces as
   /// `URLError.timedOut`. This is a CONNECTION limit only — it must never be

@@ -145,6 +145,15 @@ final class ProxyTransportTests: XCTestCase {
             "[:8080",
             "[2001:db8::1]8080",
             "http://:8080",
+            "a..b:8080",
+            "-proxy.example.com:8080",
+            "proxy-.example.com:8080",
+            "proxy..example.com:8080",
+            "[::::]:8080",
+            "[1:2:3:4:5:6:7:8:9]:8080",
+            "[1::2::3]:8080",
+            "[2001:db8:192.168.0.1]:8080",
+            "999.1.1.1:8080",
         ] {
             XCTAssertThrowsError(try ProxyEndpoint.parse(value), "must reject \(value)") {
                 error in
@@ -154,6 +163,8 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertEqual(try? ProxyEndpoint.parse("127.0.0.1:8080").host, "127.0.0.1")
         XCTAssertEqual(
             try? ProxyEndpoint.parse("proxy-1.example.com:8080").host, "proxy-1.example.com")
+        XCTAssertEqual(
+            try? ProxyEndpoint.parse("[::ffff:192.168.0.1]:8080").host, "::ffff:192.168.0.1")
     }
 
     @objc func testProxyEndpointRejectsInvalidHostCharactersDirectly() {
@@ -162,6 +173,20 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertFalse(ProxyEndpoint.isValidHost("proxy.example.com", isBracketed: true))
         XCTAssertTrue(ProxyEndpoint.isValidHost("2001:db8::1", isBracketed: true))
         XCTAssertFalse(ProxyEndpoint.isValidHost("2001:db8::1", isBracketed: false))
+        XCTAssertTrue(ProxyEndpoint.isValidHost("::1", isBracketed: true))
+        XCTAssertTrue(ProxyEndpoint.isValidHost("::", isBracketed: true))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("::::", isBracketed: true))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("1:2:3:4:5:6:7:8:9", isBracketed: true))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("1::2::3", isBracketed: true))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("", isBracketed: true))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("a..b", isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("-a.b", isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("a-.b", isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost(String(repeating: "a", count: 64) + ".b",
+                                                  isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("", isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("999.1.1.1", isBracketed: false))
+        XCTAssertTrue(ProxyEndpoint.isValidHost("255.255.255.255", isBracketed: false))
     }
 
     @objc func testProxyEndpointParseErrorsHaveDescriptions() {
@@ -230,6 +255,49 @@ final class ProxyTransportTests: XCTestCase {
         request.timeoutInterval = 0
         XCTAssertEqual(
             ProxyTransportSupport.requestTimeout(request), ProxyTransportSupport.connectTimeout)
+    }
+
+    @objc func testDictationProxySessionResourceTimeoutEqualsBudget() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        var request = URLRequest(url: URL(string: "https://api.example/v1")!)
+        request.timeoutInterval = Transcriber.networkRequestTimeout
+        let resourceTimeout = ProxyTransportSupport.requestTimeout(request)
+        XCTAssertEqual(resourceTimeout, Transcriber.networkRequestTimeout)
+        XCTAssertEqual(resourceTimeout, 20, "dictation budget must stay 20 s")
+
+        let session = ProxyTransportSupport.makeSession(
+            endpoint: endpoint, delegate: ProxyAuthenticationDelegate(username: "", password: ""),
+            resourceTimeout: resourceTimeout)
+        defer { session.finishTasksAndInvalidate() }
+        XCTAssertEqual(session.configuration.timeoutIntervalForResource, 20)
+        XCTAssertEqual(
+            session.configuration.timeoutIntervalForRequest,
+            ProxyTransportSupport.connectTimeout,
+            "the resource budget must not replace the CONNECT bound")
+    }
+
+    @objc func testProxiedTimeoutKeepsEndpointDescription() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let mapped = Transcriber.proxyRequestError(
+            URLError(.timedOut), endpoint: endpoint, proxyAuthenticationChallenged: false)
+        guard let urlError = mapped as? URLError else {
+            XCTFail("expected URLError, got \(mapped)")
+            return
+        }
+        XCTAssertEqual(urlError.code, .timedOut)
+        XCTAssertTrue(ProxyTransportSupport.isProxyFailure(urlError))
+        XCTAssertTrue(urlError.localizedDescription.contains("proxy.invalid:8080"))
+        let message = Transcriber.timeoutMessage(for: urlError)
+        XCTAssertEqual(message, urlError.localizedDescription,
+                       "proxied timeout must keep the endpoint-naming message")
+        XCTAssertNotEqual(message, Transcriber.sttTimeoutMessage)
+    }
+
+    @objc func testDirectTimeoutKeepsGenericMessage() {
+        let direct = URLError(.timedOut)
+        XCTAssertFalse(ProxyTransportSupport.isProxyFailure(direct))
+        XCTAssertEqual(
+            Transcriber.timeoutMessage(for: direct), Transcriber.sttTimeoutMessage)
     }
 
     @objc func testBatchTransportConfiguresProxyDictionary() {

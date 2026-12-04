@@ -229,11 +229,13 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
     case .authentication(let message):
       return URLError(.userAuthenticationRequired, userInfo: [NSLocalizedDescriptionKey: message])
     case .timeout(let message):
-      return URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: message])
+      return URLError(.timedOut, userInfo: ProxyTransportSupport.failureUserInfo(message))
     case .tls(let message):
-      return URLError(.secureConnectionFailed, userInfo: [NSLocalizedDescriptionKey: message])
+      return URLError(
+        .secureConnectionFailed, userInfo: ProxyTransportSupport.failureUserInfo(message))
     case .connection(let message), .tunnel(let message):
-      return URLError(.cannotConnectToHost, userInfo: [NSLocalizedDescriptionKey: message])
+      return URLError(
+        .cannotConnectToHost, userInfo: ProxyTransportSupport.failureUserInfo(message))
     }
   }
 }

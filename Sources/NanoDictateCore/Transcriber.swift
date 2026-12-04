@@ -807,12 +807,23 @@ extension Transcriber {
     case .authentication(let message):
       return TranscribeError.http(407, message)
     case .timeout(let message):
-      return URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: message])
+      return URLError(
+        .timedOut, userInfo: ProxyTransportSupport.failureUserInfo(message))
     case .tls(let message):
-      return URLError(.secureConnectionFailed, userInfo: [NSLocalizedDescriptionKey: message])
+      return URLError(
+        .secureConnectionFailed, userInfo: ProxyTransportSupport.failureUserInfo(message))
     case .connection(let message), .tunnel(let message):
-      return URLError(.cannotConnectToHost, userInfo: [NSLocalizedDescriptionKey: message])
+      return URLError(
+        .cannotConnectToHost, userInfo: ProxyTransportSupport.failureUserInfo(message))
     }
+  }
+
+  /// Message for a terminal `URLError.timedOut`. A proxied timeout keeps the
+  /// endpoint-naming description from `proxyRequestError`; a direct timeout
+  /// keeps the canonical localized "STT timeout" message.
+  static func timeoutMessage(for error: URLError) -> String {
+    ProxyTransportSupport.isProxyFailure(error)
+      ? error.localizedDescription : sttTimeoutMessage
   }
 
   /// Distinct fail-closed error for a proxy response: HTTP 407 is an
@@ -1298,7 +1309,7 @@ extension Transcriber {
         // (see OverlayController.processingMaxDuration).
         Logger.log(
           "STT timeout (attempt \(attempt)): \(error.localizedDescription)", level: "error")
-        throw TranscribeError.network(Self.sttTimeoutMessage)
+        throw TranscribeError.network(Self.timeoutMessage(for: error))
       } catch {
         // Transport-level (network) failure — eligible for retry.
         let message = error.localizedDescription
