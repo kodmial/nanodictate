@@ -1180,10 +1180,11 @@ try {
             # Simulate the harness being forcibly terminated while its real
             # guard and kill-on-close job are active. The assigned child samples
             # a real focus and Return while the holder is alive and after it
-            # disappears, recording each sampled action. The test only passes
-            # when the OS terminates that child first, the samples show no
-            # action after the holder exited, and the second target observes no
-            # input in the sampled window.
+            # disappears, recording each sampled action. The test passes when
+            # the OS terminates that child, the samples show no action after
+            # the holder exited, and the second target observes no input in the
+            # sampled window. It does not establish whether guard removal or
+            # child exit happened first.
             if ($null -ne $guardWindow) {
                 $terminationFocused = Set-RealDictationForegroundWindow -Handle $guardWindow.Handle
                 Assert-True 'forced termination test can focus the guarded editor' `
@@ -1417,7 +1418,7 @@ $form.Add_Shown({
                         "assigned process $terminationChildPid is not running or did not arm ($terminationChildArmed)"
                     # Only exercise the forced termination when the readiness
                     # assertions above succeeded. Otherwise a later pass would
-                    # not verify guard-and-job ordering at all.
+                    # not verify the guarded agent and job at all.
                     if ($terminationReady -and $terminationChildAlive) {
                         # Start the target only while the guard already holds the
                         # foreground lock. A minimized start keeps it from taking
@@ -1485,9 +1486,11 @@ $form.Add_Shown({
                         # a nonempty alive-input record proves only that at
                         # least one attempt was sampled before termination, and
                         # an empty target log proves only that no input was
-                        # observed. Guard removal is checked independently by
-                        # the control Return below, while child exit is checked
-                        # by the job-termination assertion above.
+                        # observed. That the guard is gone after the holder
+                        # exits is checked independently by the control Return
+                        # below, while child exit is checked by the
+                        # job-termination assertion above; neither establishes
+                        # which event happened first.
                         Assert-True 'forced termination test sampled an input attempt before the holder was terminated' `
                             ($terminationAliveAttempts.Count -gt 0) `
                             'the assigned agent produced no sampled input attempt before the holder was terminated'

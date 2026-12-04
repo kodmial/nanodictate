@@ -225,15 +225,16 @@ grace period. The holder acquires the foreground lock before the target is
 started, because the lock is only granted while the holder may set the
 foreground window; this ordering also keeps the target from taking the editor's
 foreground. The holder only reports readiness after the child is watching it and
-the real guard holds the foreground, so force-terminating that holder must
-terminate the child before it can act. The sampled post-exit attempts and marker
+the real guard holds the foreground, so force-terminating that holder closes the
+kill-on-close job that owns the child. The sampled post-exit attempts and marker
 remain empty, and the second target observes no inserted input in the sampled
-window. A passed-through Escape is the guard's cancellation key, not insertion
-content. A control then focuses that target and injects Return to prove the
-observation is live and the guard is gone. The check also verifies that closing
-a kill-on-close job terminates its assigned child during normal teardown. If the
-session has no interactive input desktop, the guard portion is skipped and the
-job-only portion still runs.
+window. These are sampled observations; they do not establish whether guard
+removal or child exit happened first. A passed-through Escape is the guard's
+cancellation key, not insertion content. A control then focuses that target and
+injects Return to prove the observation is live and the guard is gone. The check
+also verifies that closing a kill-on-close job terminates its assigned child
+during normal teardown. If the session has no interactive input desktop, the
+guard portion is skipped and the job-only portion still runs.
 
 If the graceful stop leaves a process behind, the harness
 terminates and closes the kill-on-close job while the guard is still active,
