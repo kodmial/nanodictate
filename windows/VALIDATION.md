@@ -133,10 +133,13 @@ opt-in qualification for the real product path on a standard GitHub-hosted
 The workflow is `workflow_dispatch` only, read-only (`contents: read`), has no
 schedule/push/pull-request trigger, is not a required check, and never installs
 a driver, reboots the runner, uses credentials or mocks a transcript/provider
-response. It is opt-in; the issue's admission policy reserves dispatch for the
-maintainer automation, and GitHub only registers `workflow_dispatch` workflows
-that exist on the default branch. The first dispatch therefore happens after
-this file is merged to `main`:
+response. A probe-only dispatch skips the GUI contract-test step so a runner
+that cannot pass the interactive focus checks still records its session and
+audio facts; full qualification runs keep that contract gate, and the separate
+contract workflow is unchanged. It is opt-in; the issue's admission policy
+reserves dispatch for the maintainer automation, and GitHub only registers
+`workflow_dispatch` workflows that exist on the default branch. The first
+dispatch therefore happens after this file is merged to `main`:
 
 ```bash
 gh workflow run windows-real-dictation.yml -f source=published
@@ -215,40 +218,44 @@ requires the real low-level hook to acknowledge a probe. It then removes that
 real hook while the guard and lock stay active and requires the next probe to
 detect the loss, so a silently removed hook during provider completion cannot
 be mistaken for a healthy one. A separate holder process owns a real guard and a
-kill-on-close job with an assigned child that keeps attempting to focus a
-test-owned second target and inject a real Return throughout the holder's
-lifetime and teardown, and records each attempt immediately after the holder
-disappears, with no grace period. The holder acquires the foreground lock before
-the target is started, because the lock is only granted while the holder may set
-the foreground window; this ordering also keeps the target from taking the
-editor's foreground. The holder only reports readiness after the child is
-watching it and the real guard holds the foreground, so force-terminating that
-holder must terminate the child before it can act, no action can occur after the
-guard is gone, and the second target receives no inserted input during or after
-the guard holder's lifetime. A passed-through Escape is the guard's cancellation
-key, not insertion content. A control then focuses that target and injects
-Return to prove the observation is live. The check also verifies that closing a
-kill-on-close job terminates its assigned child during normal teardown. If the
-session has no interactive input desktop, the guard portion is
-skipped and the job-only portion still runs.
+kill-on-close job with an assigned child that samples attempts to focus a
+test-owned second target and inject a real Return while the holder is alive and
+continues sampling after it disappears, recording each sampled attempt with no
+grace period. The holder acquires the foreground lock before the target is
+started, because the lock is only granted while the holder may set the
+foreground window; this ordering also keeps the target from taking the editor's
+foreground. The holder only reports readiness after the child is watching it and
+the real guard holds the foreground, so force-terminating that holder must
+terminate the child before it can act. The sampled post-exit attempts and marker
+remain empty, and the second target observes no inserted input in the sampled
+window. A passed-through Escape is the guard's cancellation key, not insertion
+content. A control then focuses that target and injects Return to prove the
+observation is live and the guard is gone. The check also verifies that closing
+a kill-on-close job terminates its assigned child during normal teardown. If the
+session has no interactive input desktop, the guard portion is skipped and the
+job-only portion still runs.
 
 If the graceful stop leaves a process behind, the harness
 terminates and closes the kill-on-close job while the guard is still active,
 then waits for every launched process to exit instead of relying on harness
 teardown ordering. If the harness itself is forcibly terminated, Windows
-closes the kill-on-close job handle with the process, and the real interop
-test proves that an assigned child cannot act during teardown or after the
-guard holder is gone.
-The contract tests also drive both the playback and no-route stop paths with a
-last-moment target loss and require Escape cancellation without Return. The
-foreground is also rechecked synchronously after the desktop and tab
-inspections and immediately before Return. Close other
+closes the kill-on-close job handle with the process. The real interop test
+verifies that the assigned child is terminated and that its sampled attempts
+show no action after the holder exits; a control Return after exit confirms the
+guard is gone.
+The contract tests also drive the playback stop path with a last-moment target
+loss and require Escape cancellation without Return. The no-route path never
+sends Return: it sends Escape and waits for the HUD to hide, preserving only the
+GUI verdict. The foreground is also rechecked synchronously after the desktop
+and tab inspections and immediately before Return. Close other
 applications and close other Notepad tabs, or use a dedicated Windows session,
 for a local full run.
 
 `probe_only` records the session/desktop/audio-endpoint facts without
 installing or launching the product. It reports `NOT VERIFIED / PROBE ONLY` as
-a diagnostic, not as a qualification verdict. A full run uploads
+a diagnostic, not as a qualification verdict. A full run without an interactive
+input desktop records that limitation and stops before downloading or
+installing the product. A full run uploads
 `windows/artifacts/real-dictation/` (`evidence.json`, `summary.md`, verified
 HUD window screenshots, the synthesized phrase WAV) plus installer logs, and exits
 nonzero unless the status is `FULL E2E VERIFIED`, so a green job cannot be

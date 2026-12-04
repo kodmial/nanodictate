@@ -809,7 +809,7 @@ try {
     if (-not (Test-RealDictationPlatform)) {
         throw 'The real-dictation qualification requires Windows.'
     }
-    if ((Get-DictationTokens -Text $PhraseText).Count -lt 2) {
+    if (-not $ProbeOnly -and (Get-DictationTokens -Text $PhraseText).Count -lt 2) {
         throw "PhraseText must contain at least two words so the assertion cannot pass on an unrelated transcript; got '$PhraseText'."
     }
 
@@ -868,6 +868,16 @@ try {
     if ($ProbeOnly) {
         Add-Limitation 'Probe-only run: no installer, app, hotkey, microphone or provider action was attempted.'
         exit 0
+    }
+
+    if (-not $sessionProbe.InputDesktopAvailable) {
+        # A full run cannot inject the hotkey or observe the HUD without an
+        # interactive input desktop. Finish after the session/audio evidence
+        # with the existing non-full exit code instead of downloading and
+        # installing a product that cannot be exercised.
+        Add-Limitation 'The full qualification stopped after collecting session and audio facts because no interactive input desktop is available; no installer was downloaded or run and no dictation was attempted.'
+        $blockedExitCode = Get-RealDictationExitCode -FullyVerified $false
+        exit $blockedExitCode
     }
 
     # ---------------------------------------------------------------
@@ -1241,20 +1251,19 @@ try {
         }
 
         if (-not $routeReachableAtActivation) {
-            $noRouteStopTimeoutSeconds = [Math]::Min($ResultTimeoutSeconds, 20)
-            $stop = Invoke-RealDictationGuardedStop `
-                -AgentProcessIds $agentProcessIds `
-                -EditorHandle $notepadWindow.Handle `
-                -EditorTitlePattern $editorTitlePattern `
-                -EditorFileStem $editorFileStem `
-                -TimeoutSeconds $noRouteStopTimeoutSeconds `
-                -SegmentName 'test-owned editor tab active before stopping dictation' `
-                -InactiveLimitation 'The test-owned editor tab lost the foreground before the stop hotkey; the recording was cancelled without requesting transcription.' `
-                -ForegroundLostLimitation 'The test-owned editor lost the foreground while the provider was running; the guard cancelled the pending dictation, so insertion is unverified.'
-            Add-Segment -Name 'dictation stopped cleanly' -Observed $stop.Hidden -Detail (
-                "HUD hidden: $($stop.Hidden) after $($stop.ElapsedMilliseconds) ms")
-            if ($stop.TimedOut) {
-                Add-Limitation "The HUD did not hide within $noRouteStopTimeoutSeconds seconds after the stop hotkey; the harness sent Escape while the foreground guard was active, so the recording was cancelled without a verified provider result."
+            # No test-owned audio route means the product may be capturing a
+            # physical microphone. Never send Return: that would request a
+            # provider transcription of samples the harness did not control.
+            # Cancel the recording instead while preserving the GUI evidence.
+            Send-RealDictationKey -Key 'escape'
+            $noRouteCancelTimeoutSeconds = [Math]::Min($ResultTimeoutSeconds, 20)
+            $noRouteCancelled = Wait-RealDictationHudHidden `
+                -ProcessIds $agentProcessIds -TimeoutSeconds $noRouteCancelTimeoutSeconds
+            Add-Segment -Name 'recording cancelled without a test-owned audio route' `
+                -Observed $noRouteCancelled.Hidden -Detail (
+                    "HUD hidden: $($noRouteCancelled.Hidden) after $($noRouteCancelled.ElapsedMilliseconds) ms")
+            if (-not $noRouteCancelled.Hidden) {
+                Add-Limitation "The HUD did not hide within $noRouteCancelTimeoutSeconds seconds after Escape; the recording was cancelled without requesting transcription because no test-owned audio route was confirmed."
             }
         } else {
             $wavPath = $PhraseWav

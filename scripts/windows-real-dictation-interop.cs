@@ -1167,11 +1167,14 @@ namespace NanoDictate.RealDictation
             // The retry loop runs on a background thread because
             // AttachThreadInput and the window-manager calls can block against
             // a hung window. Joining with the same budget keeps the harness on
-            // schedule even when the fallback never returns.
+            // schedule even when the fallback never returns. The worker shares
+            // this deadline so an attempt abandoned after Join times out cannot
+            // resume focusing the target once a blocking call finally returns.
+            var stopwatch = Stopwatch.StartNew();
+            long deadlineMilliseconds = budget;
             var worker = new Thread(delegate()
             {
-                var stopwatch = Stopwatch.StartNew();
-                while (stopwatch.ElapsedMilliseconds < budget)
+                while (stopwatch.ElapsedMilliseconds < deadlineMilliseconds)
                 {
                     if (SetForegroundWindow(target))
                     {
@@ -1182,31 +1185,59 @@ namespace NanoDictate.RealDictation
                             return;
                         }
                     }
+                    if (stopwatch.ElapsedMilliseconds >= deadlineMilliseconds)
+                    {
+                        break;
+                    }
                     // The foreground lock can reject a focus change; temporarily
                     // joining the target's input queue is the documented mitigation.
                     uint targetThread = GetWindowThreadProcessId(target, IntPtr.Zero);
                     uint currentThread = GetCurrentThreadId();
                     if (targetThread != 0 && targetThread != currentThread)
                     {
-                        if (AttachThreadInput(currentThread, targetThread, true))
+                        bool attached = false;
+                        try
                         {
-                            try
+                            if (AttachThreadInput(currentThread, targetThread, true))
                             {
+                                attached = true;
+                                // AttachThreadInput can block past the deadline.
+                                // Stop before issuing any focus request, but keep
+                                // the finally block responsible for detaching.
+                                if (stopwatch.ElapsedMilliseconds >= deadlineMilliseconds)
+                                {
+                                    break;
+                                }
                                 BringWindowToTop(target);
+                                if (stopwatch.ElapsedMilliseconds >= deadlineMilliseconds)
+                                {
+                                    break;
+                                }
                                 SetForegroundWindow(target);
+                                if (stopwatch.ElapsedMilliseconds >= deadlineMilliseconds)
+                                {
+                                    break;
+                                }
                                 SetFocus(target);
+                                Thread.Sleep(50);
+                                if (GetForegroundWindow() == target)
+                                {
+                                    focused = true;
+                                    return;
+                                }
                             }
-                            finally
+                        }
+                        finally
+                        {
+                            if (attached)
                             {
                                 AttachThreadInput(currentThread, targetThread, false);
                             }
-                            Thread.Sleep(50);
-                            if (GetForegroundWindow() == target)
-                            {
-                                focused = true;
-                                return;
-                            }
                         }
+                    }
+                    if (stopwatch.ElapsedMilliseconds >= deadlineMilliseconds)
+                    {
+                        break;
                     }
                     Thread.Sleep(100);
                 }

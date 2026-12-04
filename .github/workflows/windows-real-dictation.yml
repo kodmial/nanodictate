@@ -76,6 +76,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify qualification harness contracts
+        if: ${{ !inputs.probe_only }}
         shell: pwsh
         run: pwsh -NoProfile -File scripts/test-windows-real-dictation.ps1
 

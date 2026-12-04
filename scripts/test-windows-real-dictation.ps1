@@ -693,6 +693,8 @@ Assert-Throws 'trigger parsing rejects unsupported event-level YAML' {
 Assert-NotContains 'qualification workflow uses no secrets' $workflow 'secrets.'
 Assert-Contains 'qualification job uses the hosted Windows runner' $workflow 'runs-on: windows-latest'
 Assert-Contains 'qualification runs its own contract tests first' $workflow 'scripts/test-windows-real-dictation.ps1'
+Assert-Match 'qualification skips contract tests for probe-only dispatches' `
+    $workflow '(?s)- name: Verify qualification harness contracts\s+if: \$\{\{ !inputs\.probe_only \}\}\s+shell: pwsh'
 Assert-Contains 'qualification runs the real harness' $workflow 'windows/package/test-real-dictation.ps1'
 Assert-Contains 'qualification accepts a probe-only feasibility run' $workflow 'ND_PROBE_ONLY'
 Assert-Contains 'qualification accepts a test-owned phrase WAV' $workflow 'ND_PHRASE_WAV'
@@ -721,6 +723,12 @@ Assert-Match 'qualification skips fixture resolution in probe-only runs' `
 $windowsHostWorkflow = Read-Text '.github/workflows/windows.yml'
 Assert-NotContains 'required Windows host CI does not run the qualification contract tests' `
     $windowsHostWorkflow 'pwsh -NoProfile -File scripts/test-windows-real-dictation.ps1'
+Assert-NotContains 'required Windows host CI does not trigger on qualification-only scripts' `
+    $windowsHostWorkflow 'scripts/windows-real-dictation'
+Assert-NotContains 'required Windows host CI does not trigger on the qualification workflow' `
+    $windowsHostWorkflow 'windows-real-dictation.yml'
+Assert-Contains 'required Windows host CI keeps the Windows product path filter' `
+    $windowsHostWorkflow "'windows/**'"
 $contractWorkflow = Read-Text '.github/workflows/windows-real-dictation-contracts.yml'
 Assert-Match 'a separate non-required check runs on pull requests' `
     $contractWorkflow '(?m)^  pull_request:'
@@ -741,9 +749,11 @@ Assert-Contains 'published qualification requires a validated release commit' `
     $harness "if (`$null -ne `$releaseCommit -and [string]`$releaseCommit.sha -match '^[0-9a-fA-F]{40}$')"
 Assert-Contains 'workflow checkout SHA stays in environment.run.sha' `
     $harness 'sha = [string]$env:GITHUB_SHA'
-Assert-Contains 'harness counts phrase tokens directly' `
-    $harness 'if ((Get-DictationTokens -Text $PhraseText).Count -lt 2)'
+Assert-Match 'harness gates the phrase token count on a full run' `
+    $harness 'if \(-not \$ProbeOnly -and \(Get-DictationTokens -Text \$PhraseText\)\.Count -lt 2\)'
 Assert-Contains 'harness requires an interactive input desktop' $harness 'InputDesktopAvailable'
+Assert-Match 'harness stops a full run before setup without an input desktop' `
+    $harness '(?s)if \(-not \$sessionProbe\.InputDesktopAvailable\) \{.*?no installer was downloaded or run.*?Get-RealDictationExitCode -FullyVerified \$false.*?exit \$blockedExitCode.*?# Install the actual distribution'
 Assert-Contains 'harness enumerates real WASAPI endpoints' $harness 'Get-RealDictationAudioEndpoint'
 Assert-Contains 'harness focuses Notepad' $harness "notepad.exe"
 Assert-Contains 'harness tolerates packaged Notepad hosting' $harness 'Get-RealDictationWindowByTitlePattern'
@@ -862,8 +872,10 @@ Assert-Contains 'harness refuses a shared desktop before recording' `
     $harness 'Refusing to activate dictation on a shared desktop'
 Assert-Contains 'harness enumerates every visible desktop window for isolation' `
     $harness 'Get-RealDictationDesktopWindow'
-Assert-Equal 'harness uses the guarded stop in both stop paths' `
-    ([regex]::Matches($harness, [regex]::Escape('Invoke-RealDictationGuardedStop `')).Count) 2
+Assert-Equal 'harness uses the guarded stop only in the routed playback path' `
+    ([regex]::Matches($harness, [regex]::Escape('Invoke-RealDictationGuardedStop `')).Count) 1
+Assert-Match 'harness cancels a no-route recording with Escape instead of Return' `
+    $harness '(?s)if \(-not \$routeReachableAtActivation\) \{.*?Send-RealDictationKey -Key ''escape''.*?Wait-RealDictationHudHidden.*?\} else \{'
 Assert-Contains 'harness installs an event-driven foreground guard before Return' `
     $harness 'New-RealDictationForegroundGuard'
 Assert-Match 'harness checks the guard before sending Return' `
@@ -1166,12 +1178,12 @@ try {
             }
 
             # Simulate the harness being forcibly terminated while its real
-            # guard and kill-on-close job are active. The assigned child keeps
-            # attempting a real focus and Return throughout the holder's
-            # lifetime and teardown, including after the holder disappears, and
-            # records each action. The test only passes when the OS terminates
-            # that child first, no action occurs after the guard is lost, and
-            # the second target receives no input.
+            # guard and kill-on-close job are active. The assigned child samples
+            # a real focus and Return while the holder is alive and after it
+            # disappears, recording each sampled action. The test only passes
+            # when the OS terminates that child first, the samples show no
+            # action after the holder exited, and the second target observes no
+            # input in the sampled window.
             if ($null -ne $guardWindow) {
                 $terminationFocused = Set-RealDictationForegroundWindow -Handle $guardWindow.Handle
                 Assert-True 'forced termination test can focus the guarded editor' `
@@ -1201,12 +1213,12 @@ Initialize-RealDictationInterop
 $parent = [System.Diagnostics.Process]::GetProcessById($ParentPid)
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 [System.IO.File]::WriteAllText($ArmedFile, 'armed')
-# Keep attempting throughout holder teardown, not only after WaitForExit.
-# The holder publishes the second target handle only after it owns the guard
-# and foreground lock, so from then on every attempt is directed at that
-# target while the holder is still alive and after it disappears. The job must
-# terminate this child before it can act, so the first post-exit attempt must
-# never appear; a blind delay here would hide a slow kill.
+# Keep sampling attempts while the holder may still be alive and after it
+# disappears. The holder publishes the second target handle only after it owns
+# the guard and foreground lock, so from then on every sampled attempt is
+# directed at that target. The job must terminate this child before it can act,
+# so no post-exit action should be observed; a blind delay here would hide a
+# slow kill.
 $targetHandle = [long]0
 while ($true) {
     if ($targetHandle -eq 0 -and (Test-Path -LiteralPath $TargetHandleFile -PathType Leaf)) {
@@ -1469,13 +1481,20 @@ $form.Add_Shown({
                             Where-Object { $_ -like 'alive-input:*' })
                         $terminationAfterExitAttempts = @($terminationAttempts |
                             Where-Object { $_ -like 'after-exit:*' })
-                        Assert-True 'forced termination test observes the assigned agent attempting input throughout holder teardown' `
+                        # These logs are samples, not a continuous observation:
+                        # a nonempty alive-input record proves only that at
+                        # least one attempt was sampled before termination, and
+                        # an empty target log proves only that no input was
+                        # observed. Guard removal is checked independently by
+                        # the control Return below, while child exit is checked
+                        # by the job-termination assertion above.
+                        Assert-True 'forced termination test sampled an input attempt before the holder was terminated' `
                             ($terminationAliveAttempts.Count -gt 0) `
-                            'the assigned agent never attempted input before the holder exited'
-                        Assert-True 'the guarded agent cannot act after the guard holder is gone' `
+                            'the assigned agent produced no sampled input attempt before the holder was terminated'
+                        Assert-True 'forced termination test sampled no action after the holder exited' `
                             ($terminationAfterExitAttempts.Count -eq 0 -and
                                 -not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
-                            'the assigned agent recorded an action after the guard holder was force-terminated'
+                            'the assigned agent recorded a sampled action after the guard holder was force-terminated'
                         $terminationTargetKeys = @(if (Test-Path -LiteralPath $terminationTargetLog -PathType Leaf) {
                             Get-Content -LiteralPath $terminationTargetLog
                         })
@@ -1484,9 +1503,9 @@ $form.Add_Shown({
                         # the guarded agent delivering input to the target.
                         $terminationTargetInsertions = @($terminationTargetKeys |
                             Where-Object { $_ -ne 'key:Escape' })
-                        Assert-True 'the guarded agent cannot deliver input to the test-owned second target' `
+                        Assert-True 'forced termination test observed no input at the test-owned second target' `
                             ($terminationTargetInsertions.Count -eq 0) `
-                            ("the second target received input during or after the guard holder was gone: $($terminationTargetInsertions -join ', ')")
+                            ("the second target logged input during the sampled window: $($terminationTargetInsertions -join ', ')")
                         # Prove the target observation is live and the guard hook is
                         # gone: after the holder exits, the test can focus the same
                         # target and inject Return.
@@ -1746,7 +1765,7 @@ function Get-RealDictationSessionProbe {
     return [pscustomobject]@{
         SessionId = 1
         DesktopName = 'Default'
-        InputDesktopAvailable = $true
+        InputDesktopAvailable = $env:ND_TEST_INPUT_DESKTOP_UNAVAILABLE -ne '1'
         UserInteractive = $true
     }
 }
@@ -2163,6 +2182,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         TMPDIR = $env:TMPDIR
         TMP = $env:TMP
         TEMP = $env:TEMP
+        GITHUB_STEP_SUMMARY = $env:GITHUB_STEP_SUMMARY
+        GITHUB_OUTPUT = $env:GITHUB_OUTPUT
         ND_TEST_INSTALLER_CONFIG = $env:ND_TEST_INSTALLER_CONFIG
         ND_TEST_INSTALLER_MARKER = $env:ND_TEST_INSTALLER_MARKER
         ND_TEST_INSTALLER_PARTIAL = $env:ND_TEST_INSTALLER_PARTIAL
@@ -2188,8 +2209,11 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_GUARD_RESUME_AFTER_QUIET = $env:ND_TEST_GUARD_RESUME_AFTER_QUIET
         ND_TEST_AGENT_PID = $env:ND_TEST_AGENT_PID
         ND_TEST_AGENT_STOP_FAILS = $env:ND_TEST_AGENT_STOP_FAILS
+        ND_TEST_INPUT_DESKTOP_UNAVAILABLE = $env:ND_TEST_INPUT_DESKTOP_UNAVAILABLE
     }
     try {
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
         $env:ND_TEST_EDITOR_TABS = ''
         $env:ND_TEST_AUDIO_ROUTE = ''
@@ -2206,6 +2230,125 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
         $env:ND_TEST_AGENT_PID = ''
         $env:ND_TEST_AGENT_STOP_FAILS = ''
+        $env:ND_TEST_INPUT_DESKTOP_UNAVAILABLE = ''
+        $env:ND_TEST_INSTALLER_SUCCESS = ''
+
+        # A probe-only run never uses PhraseText, so a short phrase must not
+        # block its session/audio evidence. A full run must still reject it.
+        $phraseProbeRoot = Join-Path $failureRoot ('phrase-probe-' + [guid]::NewGuid().ToString('N'))
+        $phraseProbeEvidence = Join-Path $phraseProbeRoot 'evidence'
+        $phraseProbeLogs = Join-Path $phraseProbeRoot 'logs'
+        $phraseProbeTemp = Join-Path $phraseProbeRoot 'temp'
+        New-Item -ItemType Directory -Force -Path `
+            $phraseProbeEvidence, $phraseProbeLogs, $phraseProbeTemp | Out-Null
+        $env:APPDATA = Join-Path $phraseProbeRoot 'appdata'
+        $env:LOCALAPPDATA = Join-Path $phraseProbeRoot 'localappdata'
+        $env:RUNNER_TEMP = $phraseProbeTemp
+        $env:TMPDIR = $phraseProbeTemp
+        $env:TMP = $phraseProbeTemp
+        $env:TEMP = $phraseProbeTemp
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
+        $env:ND_TEST_AUDIO_ROUTE = ''
+        $phraseProbeMarker = Join-Path $phraseProbeRoot 'installer-invoked.txt'
+        $env:ND_TEST_INSTALLER_MARKER = $phraseProbeMarker
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller -ProbeOnly `
+            -PhraseText 'hello' -EvidenceDirectory $phraseProbeEvidence `
+            -LogDirectory $phraseProbeLogs *> (Join-Path $phraseProbeRoot 'probe.log')
+        $probeOnlyExitCode = $LASTEXITCODE
+        Assert-Equal 'probe-only run accepts a phrase a full run would reject' `
+            $probeOnlyExitCode 0
+        Assert-True 'probe-only run does not invoke setup' `
+            (-not (Test-Path -LiteralPath $phraseProbeMarker)) `
+            'the installer ran during a probe-only dispatch'
+        $phraseProbeEvidencePath = Join-Path $phraseProbeEvidence 'evidence.json'
+        if (Test-Path -LiteralPath $phraseProbeEvidencePath -PathType Leaf) {
+            $phraseProbeEvidenceJson = Get-Content -LiteralPath $phraseProbeEvidencePath -Raw | ConvertFrom-Json
+            Assert-Equal 'probe-only run reports its separate status' `
+                $phraseProbeEvidenceJson.status 'NOT VERIFIED / PROBE ONLY'
+        } else {
+            Fail 'probe-only run writes evidence' 'evidence.json is missing'
+        }
+        $phraseFullMarker = Join-Path $phraseProbeRoot 'installer-full-invoked.txt'
+        $env:ND_TEST_INSTALLER_MARKER = $phraseFullMarker
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller `
+            -PhraseText 'hello' -EvidenceDirectory $phraseProbeEvidence `
+            -LogDirectory $phraseProbeLogs *> (Join-Path $phraseProbeRoot 'full.log')
+        $fullInvalidPhraseExitCode = $LASTEXITCODE
+        Assert-Equal 'full run still rejects a one-word phrase' `
+            $fullInvalidPhraseExitCode 1
+        Assert-True 'full run does not invoke setup for an invalid phrase' `
+            (-not (Test-Path -LiteralPath $phraseFullMarker)) `
+            'the installer ran despite an invalid full-run phrase'
+        if (Test-Path -LiteralPath $phraseProbeEvidencePath -PathType Leaf) {
+            $fullInvalidPhraseEvidence = Get-Content -LiteralPath $phraseProbeEvidencePath -Raw | ConvertFrom-Json
+            Assert-True 'full invalid phrase records the token guard' `
+                (@($fullInvalidPhraseEvidence.limitations |
+                    Where-Object { $_ -match 'at least two words' }).Count -eq 1) `
+                'the evidence does not record the rejected phrase'
+        }
+
+        # A full run without an interactive input desktop must record the
+        # limitation and stop before downloading or installing the product.
+        # The parent summary/output sentinels prove the stubbed child cannot
+        # append its simulated verdict to the Actions job files.
+        $blockedRoot = Join-Path $failureRoot ('input-desktop-' + [guid]::NewGuid().ToString('N'))
+        $blockedEvidence = Join-Path $blockedRoot 'evidence'
+        $blockedLogs = Join-Path $blockedRoot 'logs'
+        $blockedTemp = Join-Path $blockedRoot 'temp'
+        New-Item -ItemType Directory -Force -Path `
+            $blockedEvidence, $blockedLogs, $blockedTemp | Out-Null
+        $env:APPDATA = Join-Path $blockedRoot 'appdata'
+        $env:LOCALAPPDATA = Join-Path $blockedRoot 'localappdata'
+        $env:RUNNER_TEMP = $blockedTemp
+        $env:TMPDIR = $blockedTemp
+        $env:TMP = $blockedTemp
+        $env:TEMP = $blockedTemp
+        $env:ND_TEST_AUDIO_PROBE_MODE = ''
+        $env:ND_TEST_AUDIO_ROUTE = ''
+        $env:ND_TEST_INPUT_DESKTOP_UNAVAILABLE = '1'
+        $blockedMarker = Join-Path $blockedRoot 'installer-invoked.txt'
+        $env:ND_TEST_INSTALLER_MARKER = $blockedMarker
+        $parentSummary = Join-Path $blockedRoot 'parent-summary.md'
+        $parentOutput = Join-Path $blockedRoot 'parent-output.txt'
+        Set-Content -LiteralPath $parentSummary -Value 'parent summary' -Encoding utf8
+        Set-Content -LiteralPath $parentOutput -Value 'parent output' -Encoding utf8
+        $env:GITHUB_STEP_SUMMARY = $parentSummary
+        $env:GITHUB_OUTPUT = $parentOutput
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
+        & $pwshPath -NoProfile -File $harnessCopy `
+            -Source candidate -InstallerPath $fakeInstaller `
+            -PhraseText 'two words' -EvidenceDirectory $blockedEvidence `
+            -LogDirectory $blockedLogs *> (Join-Path $blockedRoot 'harness.log')
+        $blockedExitCode = $LASTEXITCODE
+        $env:ND_TEST_INPUT_DESKTOP_UNAVAILABLE = ''
+        Assert-Equal 'no input desktop: full run exits through the non-full path' `
+            $blockedExitCode 2
+        Assert-True 'no input desktop: setup is never invoked' `
+            (-not (Test-Path -LiteralPath $blockedMarker)) `
+            'the installer ran despite the missing input desktop'
+        Assert-Equal 'no input desktop: parent job summary is unchanged' `
+            (Get-Content -LiteralPath $parentSummary -Raw).Trim() 'parent summary'
+        Assert-Equal 'no input desktop: parent job output is unchanged' `
+            (Get-Content -LiteralPath $parentOutput -Raw).Trim() 'parent output'
+        $blockedEvidencePath = Join-Path $blockedEvidence 'evidence.json'
+        Assert-True 'no input desktop: harness writes evidence' `
+            (Test-Path -LiteralPath $blockedEvidencePath -PathType Leaf) 'evidence.json is missing'
+        if (Test-Path -LiteralPath $blockedEvidencePath -PathType Leaf) {
+            $blockedEvidenceJson = Get-Content -LiteralPath $blockedEvidencePath -Raw | ConvertFrom-Json
+            Assert-Equal 'no input desktop: status reports the hosted-runner limitation' `
+                $blockedEvidenceJson.status 'NOT VERIFIED / HOSTED RUNNER BLOCKED'
+            Assert-True 'no input desktop: evidence records the stopped full run' `
+                (@($blockedEvidenceJson.limitations |
+                    Where-Object { $_ -match 'no installer was downloaded or run' }).Count -eq 1) `
+                'the evidence does not record the pre-setup stop'
+        }
         $failureScenarios = @(
             @{ Name = 'installer failure restores the pre-existing config'; Existing = 'original'; NoRunnerTemp = $false }
             @{ Name = 'installer failure removes a config it created'; Existing = $null; NoRunnerTemp = $false }
@@ -2244,6 +2387,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
             $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
             $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+            $env:GITHUB_STEP_SUMMARY = ''
+            $env:GITHUB_OUTPUT = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller -ConfigPath $operatorConfig `
                 -PhraseText 'two words' -EvidenceDirectory $evidenceDirectory `
@@ -2311,6 +2456,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = $registeredInstall
         $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $registeredEvidence `
@@ -2369,6 +2516,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
             $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
             $env:ND_TEST_STARTUP_ENTRY_MODE = $scenario.Mode
+            $env:GITHUB_STEP_SUMMARY = ''
+            $env:GITHUB_OUTPUT = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $startupEvidence `
@@ -2426,6 +2575,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
         $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $partialEvidence `
@@ -2477,6 +2628,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = $unreadablePayloadMarker
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
         $unreadableHarnessLog = Join-Path $unreadableRoot 'harness.log'
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $unreadableEvidence `
@@ -2536,6 +2689,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = '1'
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $sharedEvidence `
@@ -2591,6 +2746,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
         $env:ND_TEST_EDITOR_TABS = 'shared'
         $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $tabbedEvidence `
@@ -2651,6 +2808,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
             $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
             $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+            $env:GITHUB_STEP_SUMMARY = ''
+            $env:GITHUB_OUTPUT = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $probeEvidence `
@@ -2745,6 +2904,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_GUARD_HOOK_FAILURE = $scenario.HookFailure
             $env:ND_TEST_GUARD_LOCK_FAILURE = $scenario.LockFailure
             $env:ND_TEST_GUARD_UNLOCK_FAILURE = $scenario.UnlockFailure
+            $env:GITHUB_STEP_SUMMARY = ''
+            $env:GITHUB_OUTPUT = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $guardEvidence `
@@ -2817,13 +2978,15 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             }
         }
 
-        # A focus change immediately before Return must cancel both stop paths
-        # without requesting transcription. The guard's second synchronous
+        # A focus change immediately before Return must cancel the playback stop
+        # path without requesting transcription. The guard's second synchronous
         # check models the last-moment target loss after the desktop and tab
-        # inspections have completed.
+        # inspections have completed. The no-route path never sends Return at
+        # all: it must send Escape and hide the recording HUD even though the
+        # guard was never installed.
         $inactiveScenarios = @(
-            @{ Name = 'playback path target lost before Return'; AudioRoute = 'virtual'; Segment = 'test-owned editor tab active before requesting transcription' }
-            @{ Name = 'no-route path target lost before Return'; AudioRoute = ''; Segment = 'test-owned editor tab active before stopping dictation' }
+            @{ Name = 'playback path target lost before Return'; AudioRoute = 'virtual'; Segment = 'test-owned editor tab active before requesting transcription'; SegmentObserved = $false; LimitationPattern = 'lost the foreground before' }
+            @{ Name = 'no-route path cancels without requesting transcription'; AudioRoute = ''; Segment = 'recording cancelled without a test-owned audio route'; SegmentObserved = $true; LimitationPattern = 'could not be confirmed at recording start' }
         )
         foreach ($scenario in $inactiveScenarios) {
             $inactiveRoot = Join-Path $failureRoot ('inactive-before-return-' + [guid]::NewGuid().ToString('N'))
@@ -2865,6 +3028,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_HUD_WAIT_THROW = ''
             $inactiveEventsPath = Join-Path $inactiveRoot 'guard-events.log'
             $env:ND_TEST_GUARD_EVENTS = $inactiveEventsPath
+            $env:GITHUB_STEP_SUMMARY = ''
+            $env:GITHUB_OUTPUT = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $inactiveEvidence `
@@ -2890,13 +3055,14 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                 $inactiveEvidenceJson = Get-Content -LiteralPath $inactiveEvidencePath -Raw | ConvertFrom-Json
                 $inactiveSegments = @($inactiveEvidenceJson.segments |
                     Where-Object { $_.name -eq $scenario.Segment })
-                Assert-True "$($scenario.Name): evidence records the lost target" `
-                    ($inactiveSegments.Count -eq 1 -and -not $inactiveSegments[0].observed) `
-                    'the stop-path target segment is missing or was credited'
+                Assert-True "$($scenario.Name): evidence records the cancellation result" `
+                    ($inactiveSegments.Count -eq 1 -and
+                        $inactiveSegments[0].observed -eq $scenario.SegmentObserved) `
+                    'the cancellation segment is missing or has the wrong result'
                 Assert-True "$($scenario.Name): evidence names the cancellation reason" `
                     (@($inactiveEvidenceJson.limitations |
-                        Where-Object { $_ -match 'lost the foreground before' }).Count -eq 1) `
-                    'the evidence does not record the last-moment target loss'
+                        Where-Object { $_ -match [regex]::Escape($scenario.LimitationPattern) }).Count -eq 1) `
+                    'the evidence does not record why the recording was cancelled'
                 if ($scenario.AudioRoute -eq 'virtual') {
                     $inactiveInserted = @($inactiveEvidenceJson.segments |
                         Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
@@ -2907,17 +3073,15 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             }
         }
 
-        # If the stop hotkey does not hide the HUD, the harness must request
-        # cancellation while the foreground guard is still active, then dispose
-        # the guard only after the product acknowledges the cancel. Exercise
-        # both the playback and no-route stop paths and prove that a timed-out
-        # stop cannot credit an insertion.
+        # If the playback stop hotkey does not hide the HUD, the harness must
+        # request cancellation while the foreground guard is still active, then
+        # dispose the guard only after the product acknowledges the cancel.
+        # Prove that a timed-out stop cannot credit an insertion.
         $env:ND_TEST_GUARD_HOOK_FAILURE = ''
         $env:ND_TEST_GUARD_LOCK_FAILURE = ''
         $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''
         $stopTimeoutScenarios = @(
             @{ Name = 'playback stop timeout'; AudioRoute = 'virtual'; ExpectInsertion = $true }
-            @{ Name = 'no-route stop timeout'; AudioRoute = ''; ExpectInsertion = $false }
         )
         foreach ($scenario in $stopTimeoutScenarios) {
             $timeoutRoot = Join-Path $failureRoot ('stop-timeout-' + [guid]::NewGuid().ToString('N'))
@@ -2952,6 +3116,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_HUD_IGNORE_RETURN = '1'
             $guardEventsPath = Join-Path $timeoutRoot 'guard-events.log'
             $env:ND_TEST_GUARD_EVENTS = $guardEventsPath
+            $env:GITHUB_STEP_SUMMARY = ''
+            $env:GITHUB_OUTPUT = ''
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $timeoutEvidence `
@@ -3029,6 +3195,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_HUD_WAIT_THROW = '1'
         $waitThrowEventsPath = Join-Path $waitThrowRoot 'guard-events.log'
         $env:ND_TEST_GUARD_EVENTS = $waitThrowEventsPath
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $waitThrowEvidence `
@@ -3111,6 +3279,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_AGENT_STOP_FAILS = '1'
         $unconfirmedEventsPath = Join-Path $unconfirmedRoot 'guard-events.log'
         $env:ND_TEST_GUARD_EVENTS = $unconfirmedEventsPath
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $unconfirmedEvidence `
@@ -3200,6 +3370,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = '1'
         $resumeEventsPath = Join-Path $resumeRoot 'guard-events.log'
         $env:ND_TEST_GUARD_EVENTS = $resumeEventsPath
+        $env:GITHUB_STEP_SUMMARY = ''
+        $env:GITHUB_OUTPUT = ''
         & $pwshPath -NoProfile -File $harnessCopy `
             -Source candidate -InstallerPath $fakeInstaller `
             -PhraseText 'two words' -EvidenceDirectory $resumeEvidence `
@@ -3259,6 +3431,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
         $env:ND_TEST_AGENT_PID = ''
         $env:ND_TEST_AGENT_STOP_FAILS = ''
+        $env:ND_TEST_INPUT_DESKTOP_UNAVAILABLE = ''
     } finally {
         foreach ($name in $savedEnvironment.Keys) {
             if ($null -eq $savedEnvironment[$name]) {
@@ -3383,6 +3556,12 @@ Assert-Contains 'interop restores the target window asynchronously' `
 Assert-NotContains 'interop never blocks on synchronous ShowWindow' `
     $interop 'ShowWindow(target, SwRestore)'
 Assert-Contains 'interop bounds the focus retry with the worker join' $interop 'worker.Join(budget)'
+Assert-Contains 'interop shares the focus deadline with the retry worker' `
+    $interop 'long deadlineMilliseconds = budget;'
+Assert-Match 'interop rechecks the focus deadline after AttachThreadInput' `
+    $interop '(?s)attached = true;.*?stopwatch\.ElapsedMilliseconds >= deadlineMilliseconds.*?BringWindowToTop\(target\);'
+Assert-Contains 'interop detaches the focus worker input queue in finally' `
+    $interop 'if (attached)'
 Assert-Contains 'interop drains the render buffer before crediting playback' `
     $interop 'frames remain queued'
 Assert-Contains 'interop installs a foreground/title WinEvent hook' `
@@ -3463,10 +3642,10 @@ Assert-Contains 'validation records the default-branch dispatch blocker' $valida
 Assert-Contains 'validation does not call the registration blocker a runner limitation' $validation 'workflow-registration blocker'
 Assert-Contains 'validation documents the real hook-loss contract check' `
     $validation 'silently removed hook during provider completion'
-Assert-Contains 'validation documents the forced-termination guard check' `
-    $validation 'an assigned child cannot act during teardown or after the'
-Assert-Contains 'validation documents that the forced-termination guard holder is gone' `
-    $validation 'guard holder is gone.'
+Assert-Contains 'validation documents the sampled forced-termination guard check' `
+    $validation 'sampled attempts'
+Assert-Contains 'validation documents that the forced-termination guard is gone' `
+    $validation 'guard is gone.'
 Assert-NotContains 'validation does not claim a passed hosted dictation run' $validation 'FULL E2E VERIFIED on'
 
 Write-Host ''
