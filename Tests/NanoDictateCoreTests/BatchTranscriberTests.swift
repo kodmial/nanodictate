@@ -516,7 +516,7 @@ final class BatchTranscriberTests: XCTestCase {
 
     @objc func testRunSequentialAuthErrorAbortsInsteadOfPlaceholder() throws {
         let samples = tone(8, sampleRate: 1000)
-        for status in [401, 403, 407] {
+        for status in [401, 403] {
             do {
                 _ = try runAsync {
                     try await BatchTranscriber.run(
@@ -540,7 +540,7 @@ final class BatchTranscriberTests: XCTestCase {
 
     @objc func testRunParallelAuthErrorAbortsInsteadOfPlaceholder() throws {
         let samples = tone(8, sampleRate: 1000)
-        for status in [401, 403, 407] {
+        for status in [401, 403] {
             do {
                 _ = try runAsync {
                     try await BatchTranscriber.run(
@@ -560,6 +560,88 @@ final class BatchTranscriberTests: XCTestCase {
             } catch {
                 XCTFail("неожиданная ошибка: \(error)")
             }
+        }
+    }
+
+    @objc func testRunSequentialDirect407KeepsPlaceholderSkipping() throws {
+        let samples = tone(8, sampleRate: 1000)
+        let outcome = try runAsync {
+            try await BatchTranscriber.run(
+                samples: samples, sampleRate: 1000, maxSegment: 2, overlap: 0.5,
+                providerID: "gigaam", sourceFile: "x.wav",
+                sendOne: { _, _, _, _ in
+                    throw BatchHTTPError.http(407, message: "origin 407", retryAfter: nil)
+                },
+                delay: { _ in try await self.instantDelay(0) }
+            )
+        }
+        XCTAssertFalse(outcome.skippedIndexes.isEmpty,
+                       "direct origin 407 is a normal provider 4xx: skip, do not abort")
+        XCTAssertTrue(outcome.text.contains(BatchTranscriber.placeholder))
+    }
+
+    @objc func testRunParallelDirect407KeepsPlaceholderSkipping() throws {
+        let samples = tone(8, sampleRate: 1000)
+        let outcome = try runAsync {
+            try await BatchTranscriber.run(
+                samples: samples, sampleRate: 1000, maxSegment: 2, overlap: 0.5,
+                providerID: "gigaam", sourceFile: "x.wav",
+                sendOne: { _, _, _, _ in
+                    throw BatchHTTPError.http(407, message: "origin 407", retryAfter: nil)
+                },
+                delay: { _ in try await self.instantDelay(0) },
+                maxConcurrent: 2
+            )
+        }
+        XCTAssertFalse(outcome.skippedIndexes.isEmpty,
+                       "direct origin 407 is a normal provider 4xx: skip, do not abort")
+        XCTAssertTrue(outcome.text.contains(BatchTranscriber.placeholder))
+    }
+
+    @objc func testRunSequentialProxy407AbortsInsteadOfPlaceholder() throws {
+        let samples = tone(8, sampleRate: 1000)
+        do {
+            _ = try runAsync {
+                try await BatchTranscriber.run(
+                    samples: samples, sampleRate: 1000, maxSegment: 2, overlap: 0.5,
+                    providerID: "gigaam", sourceFile: "x.wav",
+                    sendOne: { _, _, _, _ in
+                        throw BatchHTTPError.http(407, message: "proxy auth", retryAfter: nil)
+                    },
+                    delay: { _ in try await self.instantDelay(0) },
+                    usesProxyTransport: true
+                )
+            }
+            XCTFail("proxy 407: последовательный прогон должен оборваться")
+        } catch let error as BatchHTTPError {
+            XCTAssertEqual(error.kind, .http)
+            XCTAssertEqual(error.status, 407)
+        } catch {
+            XCTFail("неожиданная ошибка: \(error)")
+        }
+    }
+
+    @objc func testRunParallelProxy407AbortsInsteadOfPlaceholder() throws {
+        let samples = tone(8, sampleRate: 1000)
+        do {
+            _ = try runAsync {
+                try await BatchTranscriber.run(
+                    samples: samples, sampleRate: 1000, maxSegment: 2, overlap: 0.5,
+                    providerID: "gigaam", sourceFile: "x.wav",
+                    sendOne: { _, _, _, _ in
+                        throw BatchHTTPError.http(407, message: "proxy auth", retryAfter: nil)
+                    },
+                    delay: { _ in try await self.instantDelay(0) },
+                    maxConcurrent: 2,
+                    usesProxyTransport: true
+                )
+            }
+            XCTFail("proxy 407: параллельный прогон должен оборваться")
+        } catch let error as BatchHTTPError {
+            XCTAssertEqual(error.kind, .http)
+            XCTAssertEqual(error.status, 407)
+        } catch {
+            XCTFail("неожиданная ошибка: \(error)")
         }
     }
 

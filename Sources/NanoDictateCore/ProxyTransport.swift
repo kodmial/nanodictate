@@ -276,17 +276,10 @@ public enum ProxyTransportSupport {
   static func failureUserInfo(_ message: String) -> [String: Any] {
     [NSLocalizedDescriptionKey: message, failureUserInfoKey: true]
   }
-  /// Upper bound of a proxy connection attempt (seconds): the request-level
-  /// idle limit used by `URLSession`. A connect timeout surfaces as
-  /// `URLError.timedOut`. This is a CONNECTION limit only — it must never be
-  /// applied to the full transfer, or dictation (20 s) and batch
-  /// (`timeout_seconds`) would expire mid-request.
-  public static let connectTimeout: TimeInterval = 15
-
-  /// Upper bound of a full proxied transfer (seconds), independent of
-  /// `connectTimeout`. Callers with a larger budget (e.g. batch
-  /// `timeout_seconds`) pass a larger value; dictation's 20 s budget fits
-  /// comfortably.
+  /// Default full-transfer budget (seconds) for callers that leave
+  /// `URLRequest.timeoutInterval` unset. A proxied request is otherwise
+  /// bounded by the caller's own budget (dictation 20 s, batch
+  /// `timeout_seconds`), never by a separate CONNECT constant.
   public static let defaultResourceTimeout: TimeInterval = 600
 
   /// `connectionProxyDictionary` enabling HTTP and HTTPS CONNECT through the
@@ -302,42 +295,36 @@ public enum ProxyTransportSupport {
     ]
   }
 
-  /// URLSession configuration with the CONNECT proxy dictionary and a bounded
-  /// connect timeout. `timeoutIntervalForResource` is a separate transfer
-  /// budget, so a slow-but-connected request is not cut off at
-  /// `connectTimeout`. `waitsForConnectivity` is disabled so an unreachable
-  /// proxy fails fast instead of waiting for a route.
+  /// URLSession configuration with the CONNECT proxy dictionary and the
+  /// caller's transfer budget. `timeoutIntervalForRequest` is an IDLE timer
+  /// for the whole task, not a CONNECT-only timer: capping it below the
+  /// budget would silently truncate a slow-but-connected origin (a 15 s cap
+  /// turned a 20 s dictation budget into 15 s and a 120 s batch chunk into
+  /// 15 s). Both limits therefore use the caller budget, so the task stays
+  /// bounded without cutting off a connected request that is still making
+  /// progress. `waitsForConnectivity` is disabled so an unreachable proxy
+  /// fails fast instead of waiting for a route.
   public static func makeConfiguration(
     endpoint: ProxyEndpoint,
-    resourceTimeout: TimeInterval = defaultResourceTimeout
+    requestTimeout: TimeInterval,
+    resourceTimeout: TimeInterval? = nil
   ) -> URLSessionConfiguration {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.connectionProxyDictionary = connectionProxyDictionary(
       host: endpoint.host, port: endpoint.port)
-    configuration.timeoutIntervalForRequest = connectTimeout
-    configuration.timeoutIntervalForResource = resourceTimeout
+    let idle = requestTimeout > 0 ? requestTimeout : defaultResourceTimeout
+    configuration.timeoutIntervalForRequest = idle
+    configuration.timeoutIntervalForResource = max(resourceTimeout ?? idle, idle)
     configuration.waitsForConnectivity = false
     return configuration
   }
 
-  /// Request timeout to submit to a proxied session: the caller's own budget
-  /// when set, otherwise the connection bound. Used as the session's
-  /// `timeoutIntervalForResource` (full transfer budget: dictation 20 s,
-  /// batch `timeout_seconds`) — never as the per-request idle bound.
+  /// Request budget to submit to a proxied session: the caller's own budget
+  /// when set, otherwise `defaultResourceTimeout`. Used for both the session's
+  /// idle limit and its full-transfer limit — a proxied request must never be
+  /// truncated below the budget the caller is willing to wait.
   public static func requestTimeout(_ request: URLRequest) -> TimeInterval {
-    request.timeoutInterval > 0 ? request.timeoutInterval : connectTimeout
-  }
-
-  /// Request as submitted to a proxied session: the per-request
-  /// `timeoutInterval` is capped by `connectTimeout` so a stalled CONNECT (or
-  /// a silent tunnel) cannot outlive the connection bound. The full-transfer
-  /// budget stays in the session's `timeoutIntervalForResource` (see
-  /// `requestTimeout(_:)`), so a slow but connected dictation/batch request is
-  /// not cut off early.
-  public static func connectBoundedRequest(_ request: URLRequest) -> URLRequest {
-    var request = request
-    request.timeoutInterval = min(requestTimeout(request), connectTimeout)
-    return request
+    request.timeoutInterval > 0 ? request.timeoutInterval : defaultResourceTimeout
   }
 
   /// URLSession with the proxy configuration and a delegate that answers
@@ -345,17 +332,21 @@ public enum ProxyTransportSupport {
   public static func makeSession(endpoint: ProxyEndpoint) -> URLSession {
     let delegate = ProxyAuthenticationDelegate(
       username: endpoint.username, password: endpoint.password)
-    return makeSession(endpoint: endpoint, delegate: delegate)
+    return makeSession(
+      endpoint: endpoint, delegate: delegate, requestTimeout: defaultResourceTimeout)
   }
 
   /// Same as `makeSession(endpoint:)`, but lets the caller keep the delegate
-  /// to observe whether the proxy requested authentication.
+  /// to observe whether the proxy requested authentication, and pass the
+  /// caller's own transfer budget (`requestTimeout`).
   static func makeSession(
     endpoint: ProxyEndpoint, delegate: ProxyAuthenticationDelegate,
-    resourceTimeout: TimeInterval = defaultResourceTimeout
+    requestTimeout: TimeInterval, resourceTimeout: TimeInterval? = nil
   ) -> URLSession {
     URLSession(
-      configuration: makeConfiguration(endpoint: endpoint, resourceTimeout: resourceTimeout),
+      configuration: makeConfiguration(
+        endpoint: endpoint, requestTimeout: requestTimeout,
+        resourceTimeout: resourceTimeout),
       delegate: delegate,
       delegateQueue: nil
     )
@@ -377,7 +368,7 @@ public enum ProxyTransportSupport {
   /// Map a URLSession error to a message naming the proxy endpoint while
   /// preserving the original `URLError.Code` (timeout stays `.timedOut`,
   /// TLS failure stays `.secureConnectionFailed`). Credentials never appear.
-  public static func map(error: URLError, endpoint: ProxyEndpoint) -> URLError {
+  static func map(error: URLError, endpoint: ProxyEndpoint) -> URLError {
     switch error.code {
     case .cannotConnectToHost, .cannotFindHost:
       return URLError(
@@ -441,6 +432,11 @@ public enum ProxyTransportSupport {
     if proxyAuthenticationChallenged || nsError.code == 307 {
       return .authentication(authenticationMessage(endpoint: endpoint))
     }
+    // CFNetwork surfaces a CONNECT timeout as a stream error, not always as
+    // `URLError.timedOut`: the stream code carried in `_kCFStreamErrorCodeKey`
+    // is a heuristic (`-2103` observed here; real timeout streams may report
+    // `-2102`). `URLError.timedOut` is matched above and covers the canonical
+    // path, so this only classifies the CFNetwork fallback.
     let streamCode = nsError.userInfo["_kCFStreamErrorCodeKey"] as? Int
     if streamCode == -2103 {
       return .timeout(

@@ -712,15 +712,8 @@ public final class Transcriber {
     }
     if let transport {
       let proxied = try await transport.send(request: request)
-      let response = STTHTTPResponse(
+      return STTHTTPResponse(
         status: proxied.status, body: proxied.body, headers: proxied.headers)
-      if let proxyEndpoint,
-        let proxyError = Self.proxyResponseError(
-          status: response.status, endpoint: proxyEndpoint, proxyChallengeObserved: false)
-      {
-        throw proxyError
-      }
-      return response
     }
     if let proxyEndpoint {
       return try await sendViaForwardProxy(
@@ -765,20 +758,18 @@ extension Transcriber {
   ) async throws -> STTHTTPResponse {
     let delegate = ProxyAuthenticationDelegate(
       username: endpoint.username, password: endpoint.password)
-    // Keep the caller's transfer budget (dictation: 20 s) as the session's
-    // full-transfer limit as well: an origin response that keeps streaming
-    // must not outlive it. The connect bound lives in
-    // `timeoutIntervalForRequest` of the session configuration; the
-    // per-request interval is capped by it too, so a stalled CONNECT cannot
-    // outlive 15 s (a request-level interval would otherwise override the
-    // session bound).
-    let resourceTimeout = ProxyTransportSupport.requestTimeout(request)
+    // The caller's budget (dictation: 20 s, or a smaller configured timeout)
+    // is both the request idle timer and the full-transfer limit. URLSession's
+    // request timeout is an idle timer for the WHOLE task, not a CONNECT-only
+    // timer, so it must not be capped below the budget: a slow-but-connected
+    // origin would be truncated mid-request and the failure misattributed to
+    // the proxy. The session's resource timeout keeps the task bounded.
+    let budget = ProxyTransportSupport.requestTimeout(request)
     let session =
-      proxySessionFactory?(endpoint, delegate, resourceTimeout)
+      proxySessionFactory?(endpoint, delegate, budget)
       ?? ProxyTransportSupport.makeSession(
-        endpoint: endpoint, delegate: delegate, resourceTimeout: resourceTimeout)
+        endpoint: endpoint, delegate: delegate, requestTimeout: budget)
     defer { session.finishTasksAndInvalidate() }
-    let request = ProxyTransportSupport.connectBoundedRequest(request)
     do {
       let (data, response): (Data, URLResponse)
       if let uploadFileURL {

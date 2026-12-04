@@ -941,8 +941,7 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
   /// Validate every `transport = "proxy"` configuration after the whole file
   /// has been parsed. Effective values inherit the root config when a provider
   /// section leaves them empty, matching `apply(_:to:)` and the runtime
-  /// builders (`RetryProvider.effectiveProvider`, the agent transcriber and
-  /// the batch CLI). Must run after `resolveActiveProvider` so validation and
+  /// builders (the agent transcriber, the batch CLI, `ProxySelection`). Must run after `resolveActiveProvider` so validation and
   /// runtime resolve empty fields from the same post-`apply` root.
   private static func validateProxyTransports(in config: AppConfig) throws {
     try validateProxyTransport(
@@ -1480,7 +1479,10 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
         .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
       let isSecretKey =
         key == "api_key" || key == "proxy_key" || key == "proxy_password"
-      let isProxyKey = key == "http_proxy" || key == "https_proxy"
+      // Only `http_proxy` exists in the parser; masking an unknown
+      // `https_proxy` key would hide a typo'd line without the config ever
+      // honoring it.
+      let isProxyKey = key == "http_proxy"
       if isSecretKey || isProxyKey,
         let eqIndex = line.firstIndex(of: "="),
         let open = line[line.index(after: eqIndex)...].firstIndex(of: "\""),

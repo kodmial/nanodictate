@@ -1768,10 +1768,11 @@ final class ConfigTests: XCTestCase {
             XCTFail("secondary provider missing")
             return
         }
-        let resolved = RetryProvider.effectiveProvider(secondary, config: config)
-        XCTAssertEqual(resolved.transport, "proxy")
-        XCTAssertEqual(resolved.httpProxy, "proxy.invalid:8080")
-        XCTAssertNotNil(try? ProxyEndpoint.parse(resolved.httpProxy))
+        let endpoint = try ProxySelection.endpoint(for: secondary, config: config)
+        XCTAssertEqual(ProxySelection.transportKind(for: secondary, config: config), "proxy")
+        XCTAssertEqual(endpoint?.host, "proxy.invalid")
+        XCTAssertEqual(endpoint?.port, 8080)
+        XCTAssertNotNil(endpoint)
     }
 
     @objc func testEmptyTransportProviderNeverGoesDirectWhenRootProxy() throws {
@@ -1796,11 +1797,9 @@ final class ConfigTests: XCTestCase {
             XCTFail("secondary provider missing")
             return
         }
-        let resolved = RetryProvider.effectiveProvider(secondary, config: config)
         XCTAssertEqual(
-            resolved.transport, "proxy",
+            ProxySelection.transportKind(for: secondary, config: config), "proxy",
             "an empty provider transport must not silently fall back to direct")
-        XCTAssertEqual(resolved.httpProxy, "proxy.invalid:8080")
         let endpoint = try ProxySelection.endpoint(for: secondary, config: config)
         XCTAssertEqual(endpoint?.host, "proxy.invalid")
         XCTAssertEqual(endpoint?.port, 8080)

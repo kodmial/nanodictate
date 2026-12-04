@@ -998,16 +998,19 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
   // a key — empty (the request fails normally), the env key does not leak
   // to foreign sections.
   let transport: BatchHTTPTransport
+  let usesProxyTransport: Bool
   do {
     if let endpoint = try ProxySelection.endpoint(for: provider, config: config) {
-      // Full-transfer budget stays the batch `timeout_seconds`; the CONNECT
-      // bound is configured separately inside the proxy session.
+      // The batch `timeout_seconds` bounds both the request idle timer and
+      // the full transfer inside the proxy session.
       let resourceTimeout =
         config.timeoutSeconds > 0
         ? config.timeoutSeconds : ProxyTransportSupport.defaultResourceTimeout
       transport = URLSessionBatchTransport(proxy: endpoint, resourceTimeout: resourceTimeout)
+      usesProxyTransport = true
     } else {
       transport = URLSessionBatchTransport()
+      usesProxyTransport = false
     }
   } catch {
     eprint(String(format: L10n.tr("cli.flag.configload"), "\(error)"))
@@ -1094,7 +1097,8 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
         // swiftlint:disable:next trailing_closure
         onProgress: { completedChunks, totalChunks, _, _, elapsed, _ in
           progressBar.update(completed: completedChunks, total: totalChunks, elapsed: elapsed)
-        }
+        },
+        usesProxyTransport: usesProxyTransport
       )
       progressBar.finish()  // newline before the summary/errors (no defer: exit never returns)
 

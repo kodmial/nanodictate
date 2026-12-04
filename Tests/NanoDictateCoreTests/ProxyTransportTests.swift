@@ -53,12 +53,26 @@ private final class ProxyStubURLProtocol: URLProtocol {
     static var body = Data()
     static var error: Error?
     static var lastRequest: URLRequest?
+    static var delay: TimeInterval = 0
+    private var cancelled = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         Self.lastRequest = request
+        let delay = Self.delay
+        guard delay > 0 else {
+            deliver()
+            return
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.cancelled else { return }
+            self.deliver()
+        }
+    }
+
+    private func deliver() {
         if let error = Self.error {
             client?.urlProtocol(self, didFailWithError: error)
             return
@@ -76,7 +90,7 @@ private final class ProxyStubURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() { cancelled = true }
 }
 
 private final class ProxyMockTransport: HTTPTransport, @unchecked Sendable {
@@ -103,7 +117,10 @@ final class ProxyTransportTests: XCTestCase {
 
     private let wavData = Data([0x52, 0x49, 0x46, 0x46])  // "RIFF"
 
-    private func runAsync(_ testName: String, _ body: @escaping () async throws -> Void) {
+    private func runAsync(
+        _ testName: String, timeout: TimeInterval = 10,
+        _ body: @escaping () async throws -> Void
+    ) {
         let expectation = expectation(description: testName)
         Task {
             do {
@@ -113,7 +130,7 @@ final class ProxyTransportTests: XCTestCase {
             }
             expectation.fulfill()
         }
-        wait(for: [expectation], timeout: 10)
+        wait(for: [expectation], timeout: timeout)
     }
 
     // MARK: - ProxyEndpoint parsing
@@ -291,34 +308,36 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertEqual(dictionary["HTTPSPort"] as? Int, 8080)
     }
 
-    @objc func testProxyConfigurationUsesConnectionDictionary() {
+    @objc func testProxyConfigurationUsesCallerBudgetForIdleAndResource() {
         let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
-        let configuration = ProxyTransportSupport.makeConfiguration(endpoint: endpoint)
+        let configuration = ProxyTransportSupport.makeConfiguration(
+            endpoint: endpoint, requestTimeout: Transcriber.networkRequestTimeout)
         let dictionary = configuration.connectionProxyDictionary
         XCTAssertEqual(dictionary?["HTTPSProxy"] as? String, "proxy.invalid")
         XCTAssertEqual(dictionary?["HTTPSPort"] as? Int, 8080)
         XCTAssertFalse(configuration.waitsForConnectivity)
-        XCTAssertEqual(configuration.timeoutIntervalForRequest, ProxyTransportSupport.connectTimeout)
         XCTAssertEqual(
-            configuration.timeoutIntervalForResource, ProxyTransportSupport.defaultResourceTimeout,
-            "the transfer budget must not be the CONNECT bound")
-        XCTAssertGreaterThan(
-            configuration.timeoutIntervalForResource, configuration.timeoutIntervalForRequest)
+            configuration.timeoutIntervalForRequest, Transcriber.networkRequestTimeout,
+            "dictation's 20 s budget must be the request idle timeout, not 15 s")
+        XCTAssertEqual(
+            configuration.timeoutIntervalForResource, Transcriber.networkRequestTimeout,
+            "the same budget bounds the full task")
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, 20)
     }
 
     @objc func testProxyConfigurationKeepsCallerResourceTimeout() {
         let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
         let configuration = ProxyTransportSupport.makeConfiguration(
-            endpoint: endpoint, resourceTimeout: 300)
-        XCTAssertEqual(configuration.timeoutIntervalForRequest, ProxyTransportSupport.connectTimeout)
+            endpoint: endpoint, requestTimeout: 120, resourceTimeout: 300)
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, 120)
         XCTAssertEqual(configuration.timeoutIntervalForResource, 300)
 
-        let dictation = ProxyTransportSupport.makeConfiguration(
-            endpoint: endpoint, resourceTimeout: Transcriber.networkRequestTimeout)
-        XCTAssertEqual(dictation.timeoutIntervalForRequest, ProxyTransportSupport.connectTimeout)
+        let batch = ProxyTransportSupport.makeConfiguration(
+            endpoint: endpoint, requestTimeout: 120)
         XCTAssertEqual(
-            dictation.timeoutIntervalForResource, Transcriber.networkRequestTimeout,
-            "dictation's full-transfer limit must stay at its 20 s budget")
+            batch.timeoutIntervalForRequest, 120,
+            "batch timeout_seconds must be the idle timeout, not a 15 s CONNECT bound")
+        XCTAssertEqual(batch.timeoutIntervalForResource, 120)
     }
 
     @objc func testRequestTimeoutKeepsCallerBudget() {
@@ -327,52 +346,24 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertEqual(ProxyTransportSupport.requestTimeout(request), 120)
         request.timeoutInterval = 0
         XCTAssertEqual(
-            ProxyTransportSupport.requestTimeout(request), ProxyTransportSupport.connectTimeout)
+            ProxyTransportSupport.requestTimeout(request),
+            ProxyTransportSupport.defaultResourceTimeout)
     }
 
-    @objc func testConnectBoundedRequestCapsStalledConnect() {
-        var request = URLRequest(url: URL(string: "https://api.example/v1")!)
-        request.timeoutInterval = 120
-        let bounded = ProxyTransportSupport.connectBoundedRequest(request)
-        XCTAssertEqual(
-            bounded.timeoutInterval, ProxyTransportSupport.connectTimeout,
-            "a per-request 120 s interval must not override the 15 s CONNECT bound")
-        XCTAssertEqual(
-            ProxyTransportSupport.requestTimeout(request), 120,
-            "the full-transfer budget stays the caller's")
-
-        request.timeoutInterval = 5
-        XCTAssertEqual(
-            ProxyTransportSupport.connectBoundedRequest(request).timeoutInterval, 5,
-            "a smaller caller budget must not be raised")
-
-        request.timeoutInterval = 0
-        XCTAssertEqual(
-            ProxyTransportSupport.connectBoundedRequest(request).timeoutInterval,
-            ProxyTransportSupport.connectTimeout)
-    }
-
-    @objc func testDictationProxySessionResourceTimeoutEqualsBudget() {
+    @objc func testDictationProxySessionUsesBudgetForIdleAndResource() {
         let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
         var request = URLRequest(url: URL(string: "https://api.example/v1")!)
         request.timeoutInterval = Transcriber.networkRequestTimeout
-        let resourceTimeout = ProxyTransportSupport.requestTimeout(request)
-        XCTAssertEqual(resourceTimeout, Transcriber.networkRequestTimeout)
-        XCTAssertEqual(resourceTimeout, 20, "dictation budget must stay 20 s")
+        let budget = ProxyTransportSupport.requestTimeout(request)
+        XCTAssertEqual(budget, Transcriber.networkRequestTimeout)
+        XCTAssertEqual(budget, 20, "dictation budget must stay 20 s")
 
         let session = ProxyTransportSupport.makeSession(
             endpoint: endpoint, delegate: ProxyAuthenticationDelegate(username: "", password: ""),
-            resourceTimeout: resourceTimeout)
+            requestTimeout: budget)
         defer { session.finishTasksAndInvalidate() }
+        XCTAssertEqual(session.configuration.timeoutIntervalForRequest, 20)
         XCTAssertEqual(session.configuration.timeoutIntervalForResource, 20)
-        XCTAssertEqual(
-            session.configuration.timeoutIntervalForRequest,
-            ProxyTransportSupport.connectTimeout,
-            "the resource budget must not replace the CONNECT bound")
-        XCTAssertEqual(
-            ProxyTransportSupport.connectBoundedRequest(request).timeoutInterval,
-            ProxyTransportSupport.connectTimeout,
-            "the request interval must stay bounded by the CONNECT timeout")
     }
 
     @objc func testProxiedTimeoutKeepsEndpointDescription() {
@@ -409,6 +400,9 @@ final class ProxyTransportTests: XCTestCase {
             proxyTransport.connectionProxyDictionary?["HTTPSPort"] as? Int,
             8080)
         XCTAssertEqual(
+            proxyTransport.configuredRequestTimeout,
+            ProxyTransportSupport.defaultResourceTimeout)
+        XCTAssertEqual(
             proxyTransport.configuredResourceTimeout,
             ProxyTransportSupport.defaultResourceTimeout)
 
@@ -419,10 +413,11 @@ final class ProxyTransportTests: XCTestCase {
     @objc func testBatchTransportKeepsConfiguredBatchBudget() {
         let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
         let transport = URLSessionBatchTransport(proxy: endpoint, resourceTimeout: 45)
+        XCTAssertEqual(transport.configuredRequestTimeout, 45)
         XCTAssertEqual(transport.configuredResourceTimeout, 45)
     }
 
-    @objc func testBatchTransportSubmitsConnectBoundedRequest() {
+    @objc func testBatchTransportSubmitsCallerBudgetUnchanged() {
         BatchResponseURLProtocol.lastRequest = nil
         BatchResponseURLProtocol.status = 200
         BatchResponseURLProtocol.body = Data("ok".utf8)
@@ -434,24 +429,22 @@ final class ProxyTransportTests: XCTestCase {
             session: session,
             proxyEndpoint: ProxyEndpoint(host: "proxy.invalid", port: 8080))
 
-        runAsync("testBatchConnectBounded") {
-            // A large transfer budget must be capped at the CONNECT bound so a
-            // silent tunnel cannot stall a chunk for the whole budget.
+        runAsync("testBatchCallerBudget") {
+            // The caller's budget (batch timeout_seconds) must reach the origin
+            // intact: capping it at 15 s silently dropped slow segments.
             var longBudget = URLRequest(url: URL(string: "https://api.example/v1")!)
             longBudget.timeoutInterval = 120
             _ = try await transport.send(request: longBudget)
             XCTAssertEqual(
-                BatchResponseURLProtocol.lastRequest?.timeoutInterval,
-                ProxyTransportSupport.connectTimeout,
-                "proxied send must submit min(budget, connectTimeout)")
+                BatchResponseURLProtocol.lastRequest?.timeoutInterval, 120,
+                "proxied send must keep the caller's 120 s budget, not cap it at 15 s")
 
-            // A budget below the bound is preserved as-is.
             var shortBudget = URLRequest(url: URL(string: "https://api.example/v2")!)
             shortBudget.timeoutInterval = 5
             _ = try await transport.send(request: shortBudget)
             XCTAssertEqual(
                 BatchResponseURLProtocol.lastRequest?.timeoutInterval, 5,
-                "a budget below the CONNECT bound must be preserved")
+                "a smaller caller budget must be preserved")
         }
         session.finishTasksAndInvalidate()
     }
@@ -1061,6 +1054,7 @@ final class ProxyTransportTests: XCTestCase {
     ProxyStubURLProtocol.body = body
     ProxyStubURLProtocol.error = error
     ProxyStubURLProtocol.lastRequest = nil
+    ProxyStubURLProtocol.delay = 0
   }
 
   @objc func testProxiedSendSucceedsThroughForwardProxy() {
@@ -1083,8 +1077,60 @@ final class ProxyTransportTests: XCTestCase {
       "the CONNECT proxy must not rewrite the request URL")
     XCTAssertEqual(
       ProxyStubURLProtocol.lastRequest?.timeoutInterval,
-      ProxyTransportSupport.connectTimeout,
-      "the proxied request must keep the CONNECT bound")
+      Transcriber.networkRequestTimeout,
+      "the proxied request must keep the caller's 20 s budget")
+  }
+
+  @objc func testProxiedSendWaitsForSlowOriginBeyondOldConnectBound() {
+    // Regression: the session idle timer used to be a hard 15 s CONNECT bound,
+    // so an origin answering at 16 s failed with -1001 even though the caller
+    // allowed 18 s. The request idle timeout must equal the caller budget.
+    resetProxyStub(status: 200, body: Data(#"{"text":"slow"}"#.utf8))
+    ProxyStubURLProtocol.delay = 16
+    let transcriber = makeStubbedProxyTranscriber()
+    var capturedBudget: TimeInterval?
+    transcriber.proxySessionFactory = { endpoint, delegate, budget in
+      capturedBudget = budget
+      let configuration = ProxyTransportSupport.makeConfiguration(
+        endpoint: endpoint, requestTimeout: budget)
+      configuration.protocolClasses = [ProxyStubURLProtocol.self]
+      return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    runAsync("testProxiedSlowOrigin", timeout: 25) {
+      let response = try await transcriber.sendForTesting(
+        request: self.proxyTestRequest(timeout: 18))
+      XCTAssertEqual(response.status, 200)
+      XCTAssertEqual(response.body, Data(#"{"text":"slow"}"#.utf8))
+    }
+    XCTAssertEqual(capturedBudget, 18, "the session factory must receive the caller budget")
+    XCTAssertEqual(
+      ProxyStubURLProtocol.lastRequest?.timeoutInterval, 18,
+      "the origin must be allowed the full 18 s caller budget")
+  }
+
+  @objc func testProxiedSendHonorsScaledBudgetNotFixedBound() {
+    // Scaled-down companion to the 16 s regression: a 3 s budget must be the
+    // idle timeout and an origin answering at 2 s must succeed.
+    resetProxyStub(status: 200, body: Data(#"{"text":"ok"}"#.utf8))
+    ProxyStubURLProtocol.delay = 2
+    let transcriber = makeStubbedProxyTranscriber()
+    var capturedBudget: TimeInterval?
+    transcriber.proxySessionFactory = { endpoint, delegate, budget in
+      capturedBudget = budget
+      let configuration = ProxyTransportSupport.makeConfiguration(
+        endpoint: endpoint, requestTimeout: budget)
+      configuration.protocolClasses = [ProxyStubURLProtocol.self]
+      return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    runAsync("testProxiedScaledBudget", timeout: 10) {
+      let response = try await transcriber.sendForTesting(
+        request: self.proxyTestRequest(timeout: 3))
+      XCTAssertEqual(response.status, 200)
+    }
+    XCTAssertEqual(capturedBudget, 3, "the session factory must receive the caller budget")
+    XCTAssertEqual(ProxyStubURLProtocol.lastRequest?.timeoutInterval, 3)
   }
 
   @objc func testProxied407WithObservedChallengeIsAuthenticationFailure() {

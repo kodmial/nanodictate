@@ -44,36 +44,17 @@ public final class RetryProvider {  // swiftlint:disable:this type_body_length
     }
   }
 
-  /// `config` supplies root-level inheritance for the default transcriber
-  /// (transport/http_proxy/proxy credentials). Without it a provider section
-  /// with an empty `transport` would silently go direct even when the root
-  /// config says `transport = "proxy"`. Callers that inject their own
-  /// `transcribeFunction` can omit it.
-  public init(config: AppConfig? = nil, transcribeFunction: TranscribeFunction? = nil) {
-    if let transcribeFunction = transcribeFunction {
-      self.transcribeFunction = transcribeFunction
-    } else {
-      self.transcribeFunction = { wav, provider in
-        try await RetryProvider.defaultTranscribe(wav, provider, config: config)
+  /// `transcribeFunction` is optional only for tests: production always
+  /// injects the closure built with the full config context (see
+  /// `NanoDictateAgent`), so this type carries no config of its own. The
+  /// fallback transcriber uses the provider section as-is (no root
+  /// inheritance) — callers that need inheritance pass their own closure.
+  public init(transcribeFunction: TranscribeFunction? = nil) {
+    self.transcribeFunction =
+      transcribeFunction
+      ?? { wav, provider in
+        try await RetryProvider.defaultTranscribe(wav, provider)
       }
-    }
-  }
-
-  /// Resolve a provider section against root config inheritance: an empty
-  /// section value takes the root value, exactly like `AppConfig.apply`.
-  /// Used by the default transcriber so a root `transport = "proxy"` is
-  /// never lost (which would be a silent direct fallback, not fail-closed).
-  static func effectiveProvider(
-    _ provider: AppConfig.Provider, config: AppConfig?
-  ) -> AppConfig.Provider {
-    guard let config = config else { return provider }
-    var resolved = provider
-    if resolved.transport.isEmpty { resolved.transport = config.transport }
-    if resolved.httpProxy.isEmpty { resolved.httpProxy = config.httpProxy }
-    if resolved.proxyUser.isEmpty { resolved.proxyUser = config.proxyUser }
-    if resolved.proxyPassword.isEmpty { resolved.proxyPassword = config.proxyPassword }
-    if resolved.proxyKeyHeader.isEmpty { resolved.proxyKeyHeader = config.proxyKeyHeader }
-    return resolved
   }
 
   /// Default impl: Transcriber from provider fields.
@@ -85,10 +66,8 @@ public final class RetryProvider {  // swiftlint:disable:this type_body_length
   /// Values shared across all RetryProvider instances.
   private static func defaultTranscribe(
     _ wav: Data,
-    _ provider: AppConfig.Provider,
-    config: AppConfig? = nil
+    _ provider: AppConfig.Provider
   ) async throws -> TranscriptionResult {
-    let provider = Self.effectiveProvider(provider, config: config)
     let relay = await Self.sharedCookieRelay(for: provider)
     let transcriber = Transcriber(
       baseURL: provider.baseURL,
