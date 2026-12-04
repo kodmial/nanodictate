@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.47] - 2026-12-04
+
+
+
+### Added
+
+* **stt:** add forward-proxy transport (`transport = "proxy"`) for STT through a local proxy ([#259](https://github.com/kodmial/nanodictate/issues/259)) ([bca2cc7](https://github.com/kodmial/nanodictate/commit/bca2cc7641de768e4de88b8e19743769f81a9070))
+
 ## [0.1.46] - 2026-10-23
 
 
@@ -660,7 +668,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   macOS TCC grants (Microphone/Accessibility) across rebuilds.
 - `nanodictate --version` / `-v` prints the current version.
 
-[Unreleased]: https://github.com/kodmial/nanodictate/compare/v0.1.46...HEAD
+[Unreleased]: https://github.com/kodmial/nanodictate/compare/v0.1.47...HEAD
+[0.1.47]: https://github.com/kodmial/nanodictate/compare/v0.1.46...v0.1.47
 [0.1.46]: https://github.com/kodmial/nanodictate/compare/v0.1.45...v0.1.46
 [0.1.45]: https://github.com/kodmial/nanodictate/compare/v0.1.44...v0.1.45
 [0.1.44]: https://github.com/kodmial/nanodictate/compare/v0.1.43...v0.1.44
