@@ -1167,10 +1167,11 @@ try {
 
             # Simulate the harness being forcibly terminated while its real
             # guard and kill-on-close job are active. The assigned child keeps
-            # attempting an action throughout the holder's teardown and records
-            # activity immediately after the holder disappears, with no grace
-            # period, so the test only passes when the OS terminates that child
-            # first and no action can occur after the guard is lost.
+            # attempting an action throughout the holder's teardown and, if it
+            # survives, tries to focus a test-owned second target and inject a
+            # real Return before recording the action. The test only passes when
+            # the OS terminates that child first, no action occurs after the
+            # guard is lost, and the second target receives no input.
             if ($null -ne $guardWindow) {
                 $terminationFocused = Set-RealDictationForegroundWindow -Handle $guardWindow.Handle
                 Assert-True 'forced termination test can focus the guarded editor' `
@@ -1186,7 +1187,16 @@ try {
                 $terminationMarker = Join-Path $terminationRoot 'agent-acted'
                 $terminationAttemptFile = Join-Path $terminationRoot 'agent-attempts.log'
                 Set-Content -LiteralPath $terminationChildScript -Encoding utf8 -Value @'
-param([int]$ParentPid, [string]$Marker, [string]$ArmedFile, [string]$AttemptFile)
+param(
+    [int]$ParentPid,
+    [string]$Marker,
+    [string]$ArmedFile,
+    [string]$AttemptFile,
+    [string]$ModulePath,
+    [long]$TargetHandle
+)
+Import-Module $ModulePath -Force
+Initialize-RealDictationInterop
 $parent = [System.Diagnostics.Process]::GetProcessById($ParentPid)
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 [System.IO.File]::WriteAllText($ArmedFile, 'armed')
@@ -1197,8 +1207,25 @@ while (-not $parent.HasExited) {
     [System.IO.File]::AppendAllText($AttemptFile, "alive:$($stopwatch.ElapsedTicks)`n")
     Start-Sleep -Milliseconds 5
 }
+# The holder owned the guard hook and foreground lock. Once it is gone, try to
+# take a test-owned second target and inject a real Return before recording the
+# action. If the job still kills this child first, the target records nothing.
+$injected = $false
+try {
+    if ($TargetHandle -gt 0 -and
+        (Set-RealDictationForegroundWindow -Handle $TargetHandle -TimeoutMilliseconds 1000)) {
+        Send-RealDictationKey -Key 'return'
+        $injected = $true
+    }
+} catch {
+}
 [System.IO.File]::AppendAllText($AttemptFile, "after-exit:$($stopwatch.ElapsedTicks)`n")
-[System.IO.File]::WriteAllText($Marker, 'parent-exited-before-child-was-killed')
+$markerText = if ($injected) {
+    'parent-exited-before-child-was-killed-after-input'
+} else {
+    'parent-exited-before-child-was-killed'
+}
+[System.IO.File]::WriteAllText($Marker, $markerText)
 '@
                 Set-Content -LiteralPath $terminationHolderScript -Encoding utf8 -Value @'
 param(
@@ -1211,6 +1238,7 @@ param(
     [string]$MarkerFile,
     [string]$ErrorFile,
     [long]$TargetHandle,
+    [long]$ChildTargetHandle,
     [string]$TitlePattern
 )
 $ErrorActionPreference = 'Stop'
@@ -1225,7 +1253,8 @@ try {
     $child = Start-Process -FilePath (Get-Process -Id $PID).Path `
         -ArgumentList @('-NoProfile', '-File', "`"$ChildScript`"", '-ParentPid', [string]$PID,
             '-Marker', "`"$MarkerFile`"", '-ArmedFile', "`"$ArmedFile`"",
-            '-AttemptFile', "`"$AttemptFile`"") `
+            '-AttemptFile', "`"$AttemptFile`"", '-ModulePath', "`"$ModulePath`"",
+            '-TargetHandle', [string]$ChildTargetHandle) `
         -NoNewWindow -PassThru
     $job.Assign([int]$child.Id)
     Set-Content -LiteralPath $PidFile -Value $child.Id
@@ -1272,16 +1301,71 @@ try {
     }
 }
 '@
+                $terminationTargetScript = Join-Path $terminationRoot 'target.ps1'
+                $terminationTargetLog = Join-Path $terminationRoot 'target-input.log'
+                $terminationTargetReady = Join-Path $terminationRoot 'target.ready'
+                $terminationTargetTitle = 'nanodictate-real-target-' + [guid]::NewGuid().ToString('N')
+                Set-Content -LiteralPath $terminationTargetScript -Encoding utf8 -Value @'
+param(
+    [string]$Title,
+    [string]$LogFile,
+    [string]$ReadyFile
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$script:targetLogFile = $LogFile
+$script:targetReadyFile = $ReadyFile
+$form = New-Object System.Windows.Forms.Form
+$form.Text = $Title
+$form.Width = 360
+$form.Height = 220
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$form.Left = 40
+$form.Top = 40
+$form.KeyPreview = $true
+$form.Add_KeyDown({
+    param($sender, $eventArgs)
+    [System.IO.File]::AppendAllText($script:targetLogFile, "key:$($eventArgs.KeyCode)`n")
+})
+$form.Add_Shown({
+    [System.IO.File]::WriteAllText($script:targetReadyFile, 'ready')
+})
+[System.Windows.Forms.Application]::Run($form)
+'@
                 $terminationChildPid = 0
-                $terminationHolder = Start-Process -FilePath $pwshPath `
-                    -ArgumentList @('-NoProfile', '-File', "`"$terminationHolderScript`"",
-                        '-ModulePath', "`"$modulePath`"", '-ChildScript', "`"$terminationChildScript`"",
-                        '-PidFile', "`"$terminationPidFile`"", '-ArmedFile', "`"$terminationArmedFile`"",
-                        '-AttemptFile', "`"$terminationAttemptFile`"",
-                        '-ReadyFile', "`"$terminationReadyFile`"", '-ErrorFile', "`"$terminationErrorFile`"",
-                        '-MarkerFile', "`"$terminationMarker`"", '-TargetHandle', [string]$guardWindow.Handle,
-                        '-TitlePattern', [string]([regex]::Escape($guardStem))) -NoNewWindow -PassThru
+                $terminationHolder = $null
+                $terminationTarget = $null
+                $terminationTargetWindow = $null
                 try {
+                    $terminationTarget = Start-Process -FilePath $pwshPath `
+                        -ArgumentList @('-NoProfile', '-Sta',
+                            '-File', "`"$terminationTargetScript`"",
+                            '-Title', "`"$terminationTargetTitle`"",
+                            '-LogFile', "`"$terminationTargetLog`"",
+                            '-ReadyFile', "`"$terminationTargetReady`"") -PassThru
+                    $targetDeadline = [DateTime]::UtcNow.AddSeconds(15)
+                    while (-not (Test-Path -LiteralPath $terminationTargetReady -PathType Leaf) -and
+                        -not $terminationTarget.HasExited -and
+                        [DateTime]::UtcNow -lt $targetDeadline) {
+                        Start-Sleep -Milliseconds 100
+                    }
+                    $terminationTargetWindow = Get-RealDictationWindowByTitlePattern `
+                        -Pattern ([regex]::Escape($terminationTargetTitle))
+                    Assert-True 'forced termination test starts a test-owned second target' `
+                        ($null -ne $terminationTargetWindow) `
+                        'the second target window did not appear'
+                    $childTargetHandle = if ($null -ne $terminationTargetWindow) {
+                        [long]$terminationTargetWindow.Handle
+                    } else { [long]0 }
+                    $terminationHolder = Start-Process -FilePath $pwshPath `
+                        -ArgumentList @('-NoProfile', '-File', "`"$terminationHolderScript`"",
+                            '-ModulePath', "`"$modulePath`"", '-ChildScript', "`"$terminationChildScript`"",
+                            '-PidFile', "`"$terminationPidFile`"", '-ArmedFile', "`"$terminationArmedFile`"",
+                            '-AttemptFile', "`"$terminationAttemptFile`"",
+                            '-ReadyFile', "`"$terminationReadyFile`"", '-ErrorFile', "`"$terminationErrorFile`"",
+                            '-MarkerFile', "`"$terminationMarker`"", '-TargetHandle', [string]$guardWindow.Handle,
+                            '-ChildTargetHandle', [string]$childTargetHandle,
+                            '-TitlePattern', [string]([regex]::Escape($guardStem))) -NoNewWindow -PassThru
                     $terminationDeadline = [DateTime]::UtcNow.AddSeconds(30)
                     while (-not (Test-Path -LiteralPath $terminationReadyFile -PathType Leaf) -and
                         -not $terminationHolder.HasExited -and
@@ -1349,17 +1433,52 @@ try {
                             ($terminationAfterExitAttempts.Count -eq 0 -and
                                 -not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
                             'the assigned agent recorded an action after the guard holder was force-terminated'
+                        $terminationTargetKeys = @(if (Test-Path -LiteralPath $terminationTargetLog -PathType Leaf) {
+                            Get-Content -LiteralPath $terminationTargetLog
+                        })
+                        Assert-True 'the guarded agent cannot deliver input to the test-owned second target' `
+                            ($terminationTargetKeys.Count -eq 0) `
+                            ("the second target received input after the guard holder was gone: $($terminationTargetKeys -join ', ')")
+                        # Prove the target observation is live and the guard hook is
+                        # gone: after the holder exits, the test can focus the same
+                        # target and inject Return.
+                        $targetControlFocused = $false
+                        if ($null -ne $terminationTargetWindow) {
+                            $targetControlFocused = [bool](Set-RealDictationForegroundWindow `
+                                -Handle $terminationTargetWindow.Handle -TimeoutMilliseconds 2000)
+                        }
+                        if ($targetControlFocused) {
+                            Send-RealDictationKey -Key 'return'
+                            Start-Sleep -Milliseconds 300
+                        }
+                        $terminationTargetControlKeys = @(if (Test-Path -LiteralPath $terminationTargetLog -PathType Leaf) {
+                            Get-Content -LiteralPath $terminationTargetLog
+                        })
+                        Assert-True 'forced termination test verifies the second target records input without a guard' `
+                            ($targetControlFocused -and $terminationTargetControlKeys.Count -gt 0) `
+                            'the second target did not record the control input'
                     }
                 } finally {
-                    if (-not $terminationHolder.HasExited) {
-                        Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
+                    if ($null -ne $terminationHolder) {
+                        if (-not $terminationHolder.HasExited) {
+                            Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
+                        }
+                        $null = $terminationHolder.WaitForExit(5000)
                     }
-                    $null = $terminationHolder.WaitForExit(5000)
                     if ($terminationChildPid -gt 0 -and
                         $null -ne (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)) {
                         Stop-Process -Id $terminationChildPid -Force -ErrorAction SilentlyContinue
                     }
-                    $terminationHolder.Dispose()
+                    if ($null -ne $terminationTarget) {
+                        if (-not $terminationTarget.HasExited) {
+                            Stop-Process -Id $terminationTarget.Id -Force -ErrorAction SilentlyContinue
+                        }
+                        $null = $terminationTarget.WaitForExit(5000)
+                        $terminationTarget.Dispose()
+                    }
+                    if ($null -ne $terminationHolder) {
+                        $terminationHolder.Dispose()
+                    }
                 }
             }
             $guardProcessIds = @()

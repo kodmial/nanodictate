@@ -217,10 +217,14 @@ detect the loss, so a silently removed hook during provider completion cannot
 be mistaken for a healthy one. A separate holder process owns a real guard and a
 kill-on-close job with an assigned child that keeps attempting an action
 throughout the holder's teardown and records activity immediately after the
-holder disappears, with no grace period. The holder only reports readiness after
-the child is watching it and the real guard holds the foreground, so
-force-terminating that holder must terminate the child before it can act and no
-action can occur after the guard is gone. The check also verifies that closing a
+holder disappears, with no grace period. If the child survives the holder, it
+tries to focus a test-owned second target and inject a real Return, so the check
+observes whether any input reaches that target after the guard hook is gone. The
+holder only reports readiness after the child is watching it and the real guard
+holds the foreground, so force-terminating that holder must terminate the child
+before it can act, no action can occur after the guard is gone, and the second
+target receives no input. A control then focuses that target and injects Return
+to prove the observation is live. The check also verifies that closing a
 kill-on-close job terminates its assigned child during normal teardown. If the
 session has no interactive input desktop, the guard portion is
 skipped and the job-only portion still runs.
