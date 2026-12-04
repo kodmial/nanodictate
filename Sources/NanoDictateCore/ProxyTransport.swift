@@ -1,0 +1,369 @@
+import Foundation
+
+// MARK: - ProxyEndpoint
+
+/// Parsed forward-proxy endpoint for `transport = "proxy"`.
+///
+/// Accepted `http_proxy` forms are `host:port` and `http://host:port`
+/// (optionally with `user:pass@` userinfo). `https://` is rejected: the
+/// forward-proxy transport only establishes a plain CONNECT tunnel, so a TLS
+/// proxy URL would imply a security level the implementation does not provide.
+/// Credentials from the config (`proxy_user`/`proxy_password`) take precedence
+/// over userinfo embedded in `http_proxy`. The display name never contains
+/// credentials, so it is safe for logs and error text.
+public struct ProxyEndpoint: Equatable {
+  public let host: String
+  public let port: Int
+  public let username: String
+  public let password: String
+
+  public init(host: String, port: Int, username: String = "", password: String = "") {
+    self.host = host
+    self.port = port
+    self.username = username
+    self.password = password
+  }
+
+  /// Redacted `host:port` form (never includes credentials).
+  public var displayName: String {
+    if host.contains(":") {
+      return "[\(host)]:\(port)"
+    }
+    return "\(host):\(port)"
+  }
+
+  public var hasCredentials: Bool {
+    !username.isEmpty || !password.isEmpty
+  }
+
+  /// Parse an `http_proxy` value for the forward-proxy transport.
+  /// Throws a distinct error for empty, `https://` and malformed values so
+  /// callers can surface a human-readable fail-closed message.
+  public static func parse(
+    _ raw: String, username: String = "", password: String = ""
+  ) throws -> ProxyEndpoint {
+    var value = raw.trimmingCharacters(in: .whitespaces)
+    guard !value.isEmpty else {
+      throw ProxyEndpointParseError.empty
+    }
+    let lowercased = value.lowercased()
+    if lowercased.hasPrefix("https://") {
+      throw ProxyEndpointParseError.httpsNotSupported
+    }
+    if lowercased.hasPrefix("http://") {
+      value = String(value.dropFirst("http://".count))
+    } else if value.contains("://") {
+      throw ProxyEndpointParseError.invalid
+    }
+    while value.hasSuffix("/") {
+      value.removeLast()
+    }
+    guard !value.isEmpty, !value.contains("/") else {
+      throw ProxyEndpointParseError.invalid
+    }
+
+    // Optional userinfo. Explicit config credentials win over userinfo.
+    var embeddedUser = ""
+    var embeddedPassword = ""
+    if let atIndex = value.lastIndex(of: "@") {
+      let userInfo = String(value[..<atIndex])
+      value = String(value[value.index(after: atIndex)...])
+      let parts = userInfo.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+      if let first = parts.first {
+        embeddedUser = String(first).removingPercentEncoding ?? String(first)
+      }
+      if parts.count > 1 {
+        embeddedPassword = String(parts[1]).removingPercentEncoding ?? String(parts[1])
+      }
+    }
+
+    let host: String
+    let portText: String
+    if value.hasPrefix("[") {
+      // IPv6 literal: [2001:db8::1]:8080
+      guard let close = value.firstIndex(of: "]") else {
+        throw ProxyEndpointParseError.invalid
+      }
+      host = String(value[value.index(after: value.startIndex)..<close])
+      let afterClose = value.index(after: close)
+      guard afterClose < value.endIndex, value[afterClose] == ":" else {
+        throw ProxyEndpointParseError.invalid
+      }
+      portText = String(value[value.index(after: afterClose)...])
+    } else {
+      guard let colon = value.lastIndex(of: ":") else {
+        throw ProxyEndpointParseError.invalid
+      }
+      host = String(value[..<colon])
+      portText = String(value[value.index(after: colon)...])
+      guard !host.contains(":") else {
+        throw ProxyEndpointParseError.invalid
+      }
+    }
+    guard !host.isEmpty, let port = Int(portText), (1...65535).contains(port) else {
+      throw ProxyEndpointParseError.invalid
+    }
+    return ProxyEndpoint(
+      host: host,
+      port: port,
+      username: username.isEmpty ? embeddedUser : username,
+      password: password.isEmpty ? embeddedPassword : password
+    )
+  }
+}
+
+public enum ProxyEndpointParseError: Error, Equatable {
+  case empty
+  case httpsNotSupported
+  case invalid
+}
+
+/// Classified failure of a forward-proxy request. Each case carries a
+/// human-readable message naming the redacted proxy endpoint; credentials are
+/// never part of it. `authentication` is reported separately from network
+/// failures so a 407/wrong-password never looks like a transient outage.
+enum ProxyFailure: Equatable {
+  case authentication(String)
+  case timeout(String)
+  case tls(String)
+  case connection(String)
+  case tunnel(String)
+}
+
+extension ProxyEndpointParseError: CustomStringConvertible {
+  public var description: String {
+    switch self {
+    case .empty:
+      return "http_proxy is empty"
+    case .httpsNotSupported:
+      return "https:// http_proxy is not supported; use host:port or http://host:port"
+    case .invalid:
+      return "http_proxy is invalid; use host:port or http://host:port"
+    }
+  }
+}
+
+// MARK: - ProxyTransportSupport
+
+/// Shared networking primitives for the forward-proxy transport
+/// (`transport = "proxy"`): CONNECT tunnel configuration, proxy-auth
+/// challenge handling and human-readable fail-closed error mapping.
+///
+/// Both the regular `Transcriber` path and the batch path use this type so
+/// their proxy behaviour cannot drift.
+public enum ProxyTransportSupport {
+  /// Upper bound of a proxy connection attempt (seconds). A connect timeout
+  /// surfaces as `URLError.timedOut`.
+  public static let connectTimeout: TimeInterval = 15
+
+  /// `connectionProxyDictionary` enabling HTTP and HTTPS CONNECT through the
+  /// same endpoint. The request URL is never rewritten for this transport.
+  public static func connectionProxyDictionary(host: String, port: Int) -> [AnyHashable: Any] {
+    [
+      "HTTPEnable": 1,
+      "HTTPProxy": host,
+      "HTTPPort": port,
+      "HTTPSEnable": 1,
+      "HTTPSProxy": host,
+      "HTTPSPort": port,
+    ]
+  }
+
+  /// URLSession configuration with the CONNECT proxy dictionary and a bounded
+  /// connect timeout. `waitsForConnectivity` is disabled so an unreachable
+  /// proxy fails fast instead of waiting for a route.
+  public static func makeConfiguration(endpoint: ProxyEndpoint) -> URLSessionConfiguration {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.connectionProxyDictionary = connectionProxyDictionary(
+      host: endpoint.host, port: endpoint.port)
+    configuration.timeoutIntervalForRequest = connectTimeout
+    configuration.timeoutIntervalForResource = connectTimeout
+    configuration.waitsForConnectivity = false
+    return configuration
+  }
+
+  /// URLSession with the proxy configuration and a delegate that answers
+  /// proxy authentication challenges only when credentials are set.
+  public static func makeSession(endpoint: ProxyEndpoint) -> URLSession {
+    let delegate = ProxyAuthenticationDelegate(
+      username: endpoint.username, password: endpoint.password)
+    return makeSession(endpoint: endpoint, delegate: delegate)
+  }
+
+  /// Same as `makeSession(endpoint:)`, but lets the caller keep the delegate
+  /// to observe whether the proxy requested authentication.
+  static func makeSession(
+    endpoint: ProxyEndpoint, delegate: ProxyAuthenticationDelegate
+  ) -> URLSession {
+    URLSession(
+      configuration: makeConfiguration(endpoint: endpoint),
+      delegate: delegate,
+      delegateQueue: nil
+    )
+  }
+
+  /// Pure decision used by the delegate: answer a proxy challenge only when
+  /// it is a proxy challenge and credentials exist. Never answers server auth.
+  public static func shouldAnswerProxyChallenge(isProxy: Bool, hasCredentials: Bool) -> Bool {
+    isProxy && hasCredentials
+  }
+
+  /// Basic credential for a proxy challenge; nil when no credentials are
+  /// configured (so URLSession never sends an empty `Proxy-Authorization`).
+  static func credential(username: String, password: String) -> URLCredential? {
+    guard !username.isEmpty || !password.isEmpty else { return nil }
+    return URLCredential(user: username, password: password, persistence: .forSession)
+  }
+
+  /// Map a URLSession error to a message naming the proxy endpoint while
+  /// preserving the original `URLError.Code` (timeout stays `.timedOut`,
+  /// TLS failure stays `.secureConnectionFailed`). Credentials never appear.
+  public static func map(error: URLError, endpoint: ProxyEndpoint) -> URLError {
+    switch error.code {
+    case .cannotConnectToHost, .cannotFindHost:
+      return URLError(
+        error.code,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "Cannot connect to proxy \(endpoint.displayName): \(error.localizedDescription)"
+        ])
+    case .secureConnectionFailed, .serverCertificateUntrusted,
+      .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+      .serverCertificateNotYetValid:
+      return URLError(
+        error.code,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "TLS handshake through proxy \(endpoint.displayName) failed: "
+            + error.localizedDescription
+        ])
+    default:
+      return error
+    }
+  }
+
+  /// Human-readable proxy-auth failure. Shared by response-based (HTTP 407)
+  /// and error-based detection so both report the same distinct message.
+  static func authenticationMessage(endpoint: ProxyEndpoint) -> String {
+    "Proxy authentication failed at \(endpoint.displayName) "
+      + "(HTTP 407 Proxy Authentication Required)"
+  }
+
+  /// Classify an error thrown by a proxied `URLSession` request. On Apple
+  /// platforms a failed CONNECT is often surfaced as a CFNetwork error rather
+  /// than a `URLError`, so matching only `URLError` would hide the proxy name
+  /// and make 407 look like a transient outage. `proxyAuthenticationChallenged`
+  /// is the session delegate's observation that the proxy asked for
+  /// credentials (the reliable 407 signal; CFNetwork reports the CONNECT
+  /// failure as error 310 without the status line).
+  static func failure(
+    error: Error, endpoint: ProxyEndpoint, proxyAuthenticationChallenged: Bool
+  ) -> ProxyFailure? {
+    let displayName = endpoint.displayName
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      case .userAuthenticationRequired, .userCancelledAuthentication:
+        return .authentication(authenticationMessage(endpoint: endpoint))
+      case .timedOut:
+        return .timeout(
+          "Proxy connection to \(displayName) timed out: \(urlError.localizedDescription)")
+      case .secureConnectionFailed, .serverCertificateUntrusted,
+        .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+        .serverCertificateNotYetValid:
+        return .tls(map(error: urlError, endpoint: endpoint).localizedDescription)
+      case .cannotConnectToHost, .cannotFindHost:
+        return .connection(map(error: urlError, endpoint: endpoint).localizedDescription)
+      default:
+        break
+      }
+    }
+    let nsError = error as NSError
+    guard nsError.domain == "kCFErrorDomainCFNetwork" else { return nil }
+    if proxyAuthenticationChallenged || nsError.code == 307 {
+      return .authentication(authenticationMessage(endpoint: endpoint))
+    }
+    let streamCode = nsError.userInfo["_kCFStreamErrorCodeKey"] as? Int
+    if streamCode == -2103 {
+      return .timeout(
+        "Proxy connection to \(displayName) timed out: \(nsError.localizedDescription)")
+    }
+    switch nsError.code {
+    case 306, 310:
+      return .connection(
+        "Cannot connect to proxy \(displayName): \(nsError.localizedDescription)")
+    case 311:
+      return .tunnel(
+        "Proxy tunnel failure at \(displayName): \(nsError.localizedDescription)")
+    default:
+      return nil
+    }
+  }
+}
+
+/// Answers HTTP proxy authentication challenges with Basic credentials.
+/// Server (origin) authentication is never answered here: STT credentials go
+/// through the normal `Authorization` header.
+final class ProxyAuthenticationDelegate: NSObject, URLSessionTaskDelegate {
+  private let username: String
+  private let password: String
+  private let lock = NSLock()
+  private var proxyChallengeSeen = false
+
+  init(username: String, password: String) {
+    self.username = username
+    self.password = password
+  }
+
+  private var hasCredentials: Bool {
+    !username.isEmpty || !password.isEmpty
+  }
+
+  /// True once the proxy asked for authentication. Thread-safe: URLSession
+  /// delivers challenges on its own queue while the request task runs.
+  var didReceiveProxyChallenge: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return proxyChallengeSeen
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    didReceive challenge: URLAuthenticationChallenge,
+    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+  ) {
+    handle(challenge: challenge, completionHandler: completionHandler)
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    didReceive challenge: URLAuthenticationChallenge,
+    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+  ) {
+    // Some Foundation versions deliver proxy challenges at session level
+    // instead of task level; answer the same way in both places.
+    handle(challenge: challenge, completionHandler: completionHandler)
+  }
+
+  private func handle(
+    challenge: URLAuthenticationChallenge,
+    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+  ) {
+    let isProxy = challenge.protectionSpace.isProxy()
+    if isProxy {
+      lock.lock()
+      proxyChallengeSeen = true
+      lock.unlock()
+    }
+    guard
+      ProxyTransportSupport.shouldAnswerProxyChallenge(
+        isProxy: isProxy, hasCredentials: hasCredentials),
+      let credential = ProxyTransportSupport.credential(
+        username: username, password: password)
+    else {
+      completionHandler(.performDefaultHandling, nil)
+      return
+    }
+    completionHandler(.useCredential, credential)
+  }
+}

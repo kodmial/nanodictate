@@ -512,11 +512,11 @@ final class BatchTranscriberTests: XCTestCase {
         XCTAssertEqual(outcome.text, "текст 0 текст 1 \(BatchTranscriber.placeholder)")
     }
 
-    // MARK: Auth-ошибки (401/403): abort вместо плейсхолдера + isResolved
+    // MARK: Auth-ошибки (401/403/407): abort вместо плейсхолдера + isResolved
 
     @objc func testRunSequentialAuthErrorAbortsInsteadOfPlaceholder() throws {
         let samples = tone(8, sampleRate: 1000)
-        for status in [401, 403] {
+        for status in [401, 403, 407] {
             do {
                 _ = try runAsync {
                     try await BatchTranscriber.run(
@@ -540,7 +540,7 @@ final class BatchTranscriberTests: XCTestCase {
 
     @objc func testRunParallelAuthErrorAbortsInsteadOfPlaceholder() throws {
         let samples = tone(8, sampleRate: 1000)
-        for status in [401, 403] {
+        for status in [401, 403, 407] {
             do {
                 _ = try runAsync {
                     try await BatchTranscriber.run(

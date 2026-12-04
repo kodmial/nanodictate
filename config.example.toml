@@ -52,7 +52,7 @@ name = "Cloudflare Workers AI"
 model = ""
 api_key = ""
 # No transport for cloudflare: section id = STT adapter, not HTTPTransport.
-# Transport is set only for http/gateway/cookie-relay.
+# Transport is set only for http/proxy/gateway/cookie-relay.
 
 [providers.airubiz]
 name = "Airubiz"
@@ -69,6 +69,18 @@ api_key = ""
 # model = ""
 # api_key = ""
 # transport = "http"
+# http_proxy = "proxy.example.com:8080"
+# proxy_user = ""
+# proxy_password = ""
+#
+# [providers.forward-proxy]
+# name = "Forward Proxy example"
+# base_url = ""
+# model = ""
+# api_key = ""
+# # Real HTTPS-over-CONNECT forward proxy (fail-closed). http_proxy accepts
+# # host:port or http://host:port; https:// is a configuration error.
+# transport = "proxy"
 # http_proxy = "proxy.example.com:8080"
 # proxy_user = ""
 # proxy_password = ""

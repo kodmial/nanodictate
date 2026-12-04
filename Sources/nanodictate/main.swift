@@ -997,7 +997,25 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
   // order): an explicit --provider with its own key gets its key, without
   // a key — empty (the request fails normally), the env key does not leak
   // to foreign sections.
-  let transport = URLSessionBatchTransport()
+  let batchTransportKind = provider.transport.isEmpty ? config.transport : provider.transport
+  let batchHTTPProxy = provider.httpProxy.isEmpty ? config.httpProxy : provider.httpProxy
+  let batchProxyUser = provider.proxyUser.isEmpty ? config.proxyUser : provider.proxyUser
+  let batchProxyPassword =
+    provider.proxyPassword.isEmpty ? config.proxyPassword : provider.proxyPassword
+  let transport: BatchHTTPTransport
+  if batchTransportKind.lowercased() == "proxy" {
+    let endpoint: ProxyEndpoint
+    do {
+      endpoint = try ProxyEndpoint.parse(
+        batchHTTPProxy, username: batchProxyUser, password: batchProxyPassword)
+    } catch {
+      eprint(String(format: L10n.tr("cli.flag.configload"), "\(error)"))
+      return 1
+    }
+    transport = URLSessionBatchTransport(proxy: endpoint)
+  } else {
+    transport = URLSessionBatchTransport()
+  }
   let activeAdapterID: String? =
     config.activeProvider.isEmpty
     ? config.providers.first?.id
@@ -1208,6 +1226,7 @@ func cmdTranscribeLegacy(_ file: String, json: Bool) -> Int32 {
     language: config.language,
     timeout: config.timeoutSeconds,
     logLevel: config.logLevel,
+    transportKind: config.transport,
     cookieRelayProvider: config.transport == "cookie-relay"
       ? CookieRelayProvider.makeForCookieRelay(baseURL: config.baseURL)
       : nil,
@@ -1712,6 +1731,7 @@ func cmdBenchmarkLive(
     language: config.language,
     timeout: config.timeoutSeconds,
     logLevel: config.logLevel,
+    transportKind: config.transport,
     cookieRelayProvider: config.transport == "cookie-relay"
       ? CookieRelayProvider.makeForCookieRelay(baseURL: config.baseURL)
       : nil,

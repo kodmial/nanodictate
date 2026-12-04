@@ -1,0 +1,572 @@
+import Foundation
+@testable import NanoDictateCore
+
+// MARK: - Mock transport
+
+private final class ChallengeSender: NSObject, URLAuthenticationChallengeSender {
+    func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
+    func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
+    func cancel(_ challenge: URLAuthenticationChallenge) {}
+    func performDefaultHandling(for challenge: URLAuthenticationChallenge) {}
+    func reject(_ challenge: URLAuthenticationChallenge) {}
+}
+
+private final class ProxyMockTransport: HTTPTransport, @unchecked Sendable {
+    var status: Int
+    var body: Data
+    private(set) var requestCount = 0
+    private(set) var lastRequest: URLRequest?
+
+    init(status: Int, body: Data = Data()) {
+        self.status = status
+        self.body = body
+    }
+
+    func send(request: URLRequest) async throws -> (
+        status: Int, body: Data, headers: [String: String]
+    ) {
+        requestCount += 1
+        lastRequest = request
+        return (status, body, [:])
+    }
+}
+
+final class ProxyTransportTests: XCTestCase {
+
+    private let wavData = Data([0x52, 0x49, 0x46, 0x46])  // "RIFF"
+
+    private func runAsync(_ testName: String, _ body: @escaping () async throws -> Void) {
+        let expectation = expectation(description: testName)
+        Task {
+            do {
+                try await body()
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 10)
+    }
+
+    // MARK: - ProxyEndpoint parsing
+
+    @objc func testProxyEndpointAcceptsHostPortAndHTTPPrefix() throws {
+        let bare = try ProxyEndpoint.parse("proxy.invalid:8080")
+        XCTAssertEqual(bare.host, "proxy.invalid")
+        XCTAssertEqual(bare.port, 8080)
+        XCTAssertFalse(bare.hasCredentials)
+
+        let withScheme = try ProxyEndpoint.parse("http://proxy.example.com:8080")
+        XCTAssertEqual(withScheme.host, "proxy.example.com")
+        XCTAssertEqual(withScheme.port, 8080)
+
+        let trailing = try ProxyEndpoint.parse("http://proxy.example.com:8080/")
+        XCTAssertEqual(trailing.host, "proxy.example.com")
+        XCTAssertEqual(trailing.port, 8080)
+    }
+
+    @objc func testProxyEndpointAcceptsIPv6() throws {
+        let endpoint = try ProxyEndpoint.parse("http://[2001:db8::1]:8080")
+        XCTAssertEqual(endpoint.host, "2001:db8::1")
+        XCTAssertEqual(endpoint.port, 8080)
+        XCTAssertEqual(endpoint.displayName, "[2001:db8::1]:8080")
+    }
+
+    @objc func testProxyEndpointExplicitCredentialsWinOverUserinfo() throws {
+        let endpoint = try ProxyEndpoint.parse(
+            "http://embedded:secret@proxy.example.com:8080",
+            username: "alice", password: "hunter2")
+        XCTAssertEqual(endpoint.username, "alice")
+        XCTAssertEqual(endpoint.password, "hunter2")
+        XCTAssertFalse(endpoint.displayName.contains("alice"))
+        XCTAssertFalse(endpoint.displayName.contains("hunter2"))
+
+        let embedded = try ProxyEndpoint.parse("http://embedded:secret@proxy.example.com:8080")
+        XCTAssertEqual(embedded.username, "embedded")
+        XCTAssertEqual(embedded.password, "secret")
+    }
+
+    @objc func testProxyEndpointRejectsHTTPS() {
+        XCTAssertThrowsError(try ProxyEndpoint.parse("https://proxy.example.com:8080")) { error in
+            XCTAssertEqual(error as? ProxyEndpointParseError, .httpsNotSupported)
+        }
+    }
+
+    @objc func testProxyEndpointRejectsEmptyAndMalformed() {
+        XCTAssertThrowsError(try ProxyEndpoint.parse("")) { error in
+            XCTAssertEqual(error as? ProxyEndpointParseError, .empty)
+        }
+        for value in [
+            "proxy.example.com",
+            "socks5://proxy.example.com:1080",
+            "proxy.example.com:not-a-port",
+            "proxy.example.com:0",
+            "proxy.example.com:70000",
+            "http://proxy.example.com:8080/path",
+        ] {
+            XCTAssertThrowsError(try ProxyEndpoint.parse(value), "must reject \(value)") {
+                error in
+                XCTAssertEqual(error as? ProxyEndpointParseError, .invalid, "value=\(value)")
+            }
+        }
+    }
+
+    @objc func testProxyEndpointParseErrorsHaveDescriptions() {
+        XCTAssertEqual(ProxyEndpointParseError.empty.description, "http_proxy is empty")
+        XCTAssertTrue(
+            ProxyEndpointParseError.httpsNotSupported.description.contains("https://"))
+        XCTAssertTrue(ProxyEndpointParseError.invalid.description.contains("invalid"))
+    }
+
+    // MARK: - Session configuration
+
+    @objc func testPublicMakeSessionBuildsProxySession() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let session = ProxyTransportSupport.makeSession(endpoint: endpoint)
+        defer { session.finishTasksAndInvalidate() }
+        XCTAssertEqual(
+            session.configuration.connectionProxyDictionary?["HTTPSProxy"] as? String,
+            "proxy.invalid")
+    }
+
+    @objc func testProxyConnectionDictionaryEnablesHTTPAndHTTPS() {
+        let dictionary = ProxyTransportSupport.connectionProxyDictionary(
+            host: "proxy.invalid", port: 8080)
+        XCTAssertEqual(dictionary["HTTPEnable"] as? Int, 1)
+        XCTAssertEqual(dictionary["HTTPProxy"] as? String, "proxy.invalid")
+        XCTAssertEqual(dictionary["HTTPPort"] as? Int, 8080)
+        XCTAssertEqual(dictionary["HTTPSEnable"] as? Int, 1)
+        XCTAssertEqual(dictionary["HTTPSProxy"] as? String, "proxy.invalid")
+        XCTAssertEqual(dictionary["HTTPSPort"] as? Int, 8080)
+    }
+
+    @objc func testProxyConfigurationUsesConnectionDictionary() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let configuration = ProxyTransportSupport.makeConfiguration(endpoint: endpoint)
+        let dictionary = configuration.connectionProxyDictionary
+        XCTAssertEqual(dictionary?["HTTPSProxy"] as? String, "proxy.invalid")
+        XCTAssertEqual(dictionary?["HTTPSPort"] as? Int, 8080)
+        XCTAssertFalse(configuration.waitsForConnectivity)
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, ProxyTransportSupport.connectTimeout)
+    }
+
+    @objc func testBatchTransportConfiguresProxyDictionary() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let proxyTransport = URLSessionBatchTransport(proxy: endpoint)
+        XCTAssertEqual(
+            proxyTransport.connectionProxyDictionary?["HTTPSProxy"] as? String,
+            "proxy.invalid")
+        XCTAssertEqual(
+            proxyTransport.connectionProxyDictionary?["HTTPSPort"] as? Int,
+            8080)
+
+        let directTransport = URLSessionBatchTransport()
+        XCTAssertNil(directTransport.connectionProxyDictionary)
+    }
+
+    @objc func testBatchProxyAuthFailureBecomes407Response() {
+        let response = URLSessionBatchTransport.proxyFailureResponse(
+            .authentication("Proxy authentication failed at proxy.invalid:8080"))
+        XCTAssertEqual(response?.status, 407)
+        XCTAssertEqual(response?.body, Data())
+
+        XCTAssertNil(
+            URLSessionBatchTransport.proxyFailureResponse(
+                .timeout("Proxy connection timed out")))
+    }
+
+    @objc func testBatchProxyFailuresKeepDistinctErrorCodes() {
+        let timeout = URLSessionBatchTransport.proxyFailureError(
+            .timeout("Proxy connection to proxy.invalid:8080 timed out"))
+        XCTAssertEqual((timeout as? URLError)?.code, .timedOut)
+        XCTAssertTrue(timeout.localizedDescription.contains("proxy.invalid:8080"))
+
+        let tls = URLSessionBatchTransport.proxyFailureError(
+            .tls("TLS handshake through proxy proxy.invalid:8080 failed"))
+        XCTAssertEqual((tls as? URLError)?.code, .secureConnectionFailed)
+
+        let connection = URLSessionBatchTransport.proxyFailureError(
+            .connection("Cannot connect to proxy proxy.invalid:8080"))
+        XCTAssertEqual((connection as? URLError)?.code, .cannotConnectToHost)
+
+        let tunnel = URLSessionBatchTransport.proxyFailureError(
+            .tunnel("Proxy tunnel failure at proxy.invalid:8080"))
+        XCTAssertEqual((tunnel as? URLError)?.code, .cannotConnectToHost)
+    }
+
+    // MARK: - Proxy authentication
+
+    @objc func testProxyChallengeAnsweredOnlyWithCredentials() {
+        XCTAssertTrue(
+            ProxyTransportSupport.shouldAnswerProxyChallenge(
+                isProxy: true, hasCredentials: true))
+        XCTAssertFalse(
+            ProxyTransportSupport.shouldAnswerProxyChallenge(
+                isProxy: true, hasCredentials: false))
+        XCTAssertFalse(
+            ProxyTransportSupport.shouldAnswerProxyChallenge(
+                isProxy: false, hasCredentials: true),
+            "server auth must not receive proxy credentials")
+    }
+
+    @objc func testProxyCredentialOnlyWhenConfigured() {
+        XCTAssertNil(
+            ProxyTransportSupport.credential(username: "", password: ""),
+            "no credentials must not produce an empty Proxy-Authorization")
+        let credential = ProxyTransportSupport.credential(
+            username: "alice", password: "secret")
+        XCTAssertEqual(credential?.user, "alice")
+        XCTAssertEqual(credential?.password, "secret")
+    }
+
+    private func makeProxyChallenge() -> URLAuthenticationChallenge {
+        let space = URLProtectionSpace(
+            proxyHost: "proxy.invalid", port: 8080, type: "http",
+            realm: nil, authenticationMethod: NSURLAuthenticationMethodHTTPBasic)
+        return URLAuthenticationChallenge(
+            protectionSpace: space, proposedCredential: nil, previousFailureCount: 0,
+            failureResponse: nil, error: nil, sender: ChallengeSender())
+    }
+
+    @objc func testProxyChallengeDelegateUsesCredentialsWhenConfigured() {
+        let delegate = ProxyAuthenticationDelegate(username: "alice", password: "secret")
+        let task = URLSession.shared.dataTask(with: URL(string: "https://example.invalid")!)
+        var disposition: URLSession.AuthChallengeDisposition?
+        var credential: URLCredential?
+        delegate.urlSession(
+            URLSession.shared, task: task, didReceive: makeProxyChallenge()
+        ) { result, usedCredential in
+            disposition = result
+            credential = usedCredential
+        }
+        XCTAssertEqual(disposition, .useCredential)
+        XCTAssertEqual(credential?.user, "alice")
+        XCTAssertEqual(credential?.password, "secret")
+        XCTAssertTrue(delegate.didReceiveProxyChallenge)
+    }
+
+    @objc func testProxyChallengeDelegateDefaultsWithoutCredentials() {
+        let delegate = ProxyAuthenticationDelegate(username: "", password: "")
+        var disposition: URLSession.AuthChallengeDisposition?
+        delegate.urlSession(
+            URLSession.shared, didReceive: makeProxyChallenge()
+        ) { result, _ in
+            disposition = result
+        }
+        XCTAssertEqual(disposition, .performDefaultHandling)
+        XCTAssertTrue(delegate.didReceiveProxyChallenge)
+    }
+
+    // MARK: - Error mapping
+
+    @objc func testCannotConnectErrorNamesProxyEndpoint() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let mapped = ProxyTransportSupport.map(
+            error: URLError(.cannotConnectToHost), endpoint: endpoint)
+        XCTAssertEqual(mapped.code, .cannotConnectToHost)
+        XCTAssertTrue(mapped.localizedDescription.contains("proxy.invalid:8080"))
+    }
+
+    @objc func testTimeoutPreservesURLErrorCode() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let mapped = ProxyTransportSupport.map(error: URLError(.timedOut), endpoint: endpoint)
+        XCTAssertEqual(mapped.code, .timedOut)
+    }
+
+    @objc func testTLSFailureReportedSeparatelyAndNamesProxy() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let mapped = ProxyTransportSupport.map(
+            error: URLError(.secureConnectionFailed), endpoint: endpoint)
+        XCTAssertEqual(mapped.code, .secureConnectionFailed)
+        XCTAssertTrue(mapped.localizedDescription.contains("TLS"))
+        XCTAssertTrue(mapped.localizedDescription.contains("proxy.invalid:8080"))
+    }
+
+    @objc func testErrorMappingNeverIncludesCredentials() {
+        let endpoint = ProxyEndpoint(
+            host: "proxy.invalid", port: 8080, username: "alice", password: "top-secret")
+        let mapped = ProxyTransportSupport.map(
+            error: URLError(.cannotConnectToHost), endpoint: endpoint)
+        XCTAssertFalse(mapped.localizedDescription.contains("alice"))
+        XCTAssertFalse(mapped.localizedDescription.contains("top-secret"))
+    }
+
+    @objc func testCFNetworkProxyConnectionFailureNamesProxy() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let error = NSError(
+            domain: "kCFErrorDomainCFNetwork",
+            code: 310,
+            userInfo: ["_kCFStreamErrorCodeKey": -2096])
+        guard
+            let failure = ProxyTransportSupport.failure(
+                error: error, endpoint: endpoint, proxyAuthenticationChallenged: false)
+        else {
+            XCTFail("CFNetwork proxy failure must be classified")
+            return
+        }
+        guard case .connection(let message) = failure else {
+            XCTFail("Expected .connection, got \(failure)")
+            return
+        }
+        XCTAssertTrue(message.contains("proxy.invalid:8080"))
+    }
+
+    @objc func testCFNetworkProxyTimeoutClassifiedAsTimeout() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let error = NSError(
+            domain: "kCFErrorDomainCFNetwork",
+            code: 310,
+            userInfo: ["_kCFStreamErrorCodeKey": -2103])
+        guard
+            let failure = ProxyTransportSupport.failure(
+                error: error, endpoint: endpoint, proxyAuthenticationChallenged: false)
+        else {
+            XCTFail("CFNetwork proxy timeout must be classified")
+            return
+        }
+        guard case .timeout(let message) = failure else {
+            XCTFail("Expected .timeout, got \(failure)")
+            return
+        }
+        XCTAssertTrue(message.contains("proxy.invalid:8080"))
+    }
+
+    @objc func testURLErrorProxyFailuresAreClassified() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+
+        let auth = ProxyTransportSupport.failure(
+            error: URLError(.userAuthenticationRequired), endpoint: endpoint,
+            proxyAuthenticationChallenged: false)
+        guard case .authentication(let authMessage) = auth else {
+            XCTFail("Expected .authentication, got \(String(describing: auth))")
+            return
+        }
+        XCTAssertTrue(authMessage.contains("authentication"))
+
+        let timeout = ProxyTransportSupport.failure(
+            error: URLError(.timedOut), endpoint: endpoint,
+            proxyAuthenticationChallenged: false)
+        guard case .timeout(let timeoutMessage) = timeout else {
+            XCTFail("Expected .timeout, got \(String(describing: timeout))")
+            return
+        }
+        XCTAssertTrue(timeoutMessage.contains("proxy.invalid:8080"))
+
+        let tls = ProxyTransportSupport.failure(
+            error: URLError(.secureConnectionFailed), endpoint: endpoint,
+            proxyAuthenticationChallenged: false)
+        guard case .tls(let tlsMessage) = tls else {
+            XCTFail("Expected .tls, got \(String(describing: tls))")
+            return
+        }
+        XCTAssertTrue(tlsMessage.contains("TLS"))
+
+        let connection = ProxyTransportSupport.failure(
+            error: URLError(.cannotFindHost), endpoint: endpoint,
+            proxyAuthenticationChallenged: false)
+        guard case .connection(let connectionMessage) = connection else {
+            XCTFail("Expected .connection, got \(String(describing: connection))")
+            return
+        }
+        XCTAssertTrue(connectionMessage.contains("proxy.invalid:8080"))
+    }
+
+    @objc func testUnrecognizedProxyErrorsStayUnclassified() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        XCTAssertNil(
+            ProxyTransportSupport.failure(
+                error: URLError(.badURL), endpoint: endpoint,
+                proxyAuthenticationChallenged: false))
+        XCTAssertNil(
+            ProxyTransportSupport.failure(
+                error: NSError(domain: "NSCocoaErrorDomain", code: 1), endpoint: endpoint,
+                proxyAuthenticationChallenged: false))
+        let tunnel = ProxyTransportSupport.failure(
+            error: NSError(domain: "kCFErrorDomainCFNetwork", code: 311), endpoint: endpoint,
+            proxyAuthenticationChallenged: false)
+        guard case .tunnel(let message) = tunnel else {
+            XCTFail("Expected .tunnel, got \(String(describing: tunnel))")
+            return
+        }
+        XCTAssertTrue(message.contains("tunnel"))
+    }
+
+    @objc func testProxyAuthenticationChallengeClassifiedAsAuthFailure() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let error = NSError(domain: "kCFErrorDomainCFNetwork", code: 310)
+        guard
+            let failure = ProxyTransportSupport.failure(
+                error: error, endpoint: endpoint, proxyAuthenticationChallenged: true)
+        else {
+            XCTFail("A proxy auth challenge must be classified")
+            return
+        }
+        guard case .authentication(let message) = failure else {
+            XCTFail("Expected .authentication, got \(failure)")
+            return
+        }
+        XCTAssertTrue(message.contains("authentication"))
+        XCTAssertTrue(message.contains("proxy.invalid:8080"))
+        XCTAssertFalse(message.contains("secret"))
+    }
+
+    @objc func testBadProxyCredentialsClassifiedAsAuthFailure() {
+        let endpoint = ProxyEndpoint(
+            host: "proxy.invalid", port: 8080, username: "alice", password: "top-secret")
+        let error = NSError(domain: "kCFErrorDomainCFNetwork", code: 307)
+        guard
+            let failure = ProxyTransportSupport.failure(
+                error: error, endpoint: endpoint, proxyAuthenticationChallenged: false)
+        else {
+            XCTFail("Bad proxy credentials must be classified")
+            return
+        }
+        guard case .authentication(let message) = failure else {
+            XCTFail("Expected .authentication, got \(failure)")
+            return
+        }
+        XCTAssertFalse(message.contains("alice"))
+        XCTAssertFalse(message.contains("top-secret"))
+    }
+
+    @objc func testProxyRequestErrorKeepsAuthDistinct() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let error = NSError(domain: "kCFErrorDomainCFNetwork", code: 310)
+        let mapped = Transcriber.proxyRequestError(
+            error, endpoint: endpoint, proxyAuthenticationChallenged: true)
+        guard let transcribeError = mapped as? TranscribeError,
+            case .http(let code, let message) = transcribeError
+        else {
+            XCTFail("Expected TranscribeError.http(407), got \(mapped)")
+            return
+        }
+        XCTAssertEqual(code, 407)
+        XCTAssertTrue(message.contains("authentication"))
+    }
+
+    @objc func testProxyRequestErrorKeepsTimeoutCode() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        let error = NSError(
+            domain: "kCFErrorDomainCFNetwork",
+            code: 310,
+            userInfo: ["_kCFStreamErrorCodeKey": -2103])
+        let mapped = Transcriber.proxyRequestError(
+            error, endpoint: endpoint, proxyAuthenticationChallenged: false)
+        XCTAssertEqual((mapped as? URLError)?.code, .timedOut)
+        XCTAssertTrue(mapped.localizedDescription.contains("proxy.invalid:8080"))
+    }
+
+    @objc func testProxyResponseErrorsAreDistinct() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        guard let auth = Transcriber.proxyResponseError(status: 407, endpoint: endpoint) else {
+            XCTFail("407 must map to an error")
+            return
+        }
+        guard case .http(let code, let message) = auth else {
+            XCTFail("407 must stay an HTTP error, got \(auth)")
+            return
+        }
+        XCTAssertEqual(code, 407)
+        XCTAssertTrue(message.contains("authentication"))
+
+        guard let upstream = Transcriber.proxyResponseError(status: 502, endpoint: endpoint) else {
+            XCTFail("502 must map to an error")
+            return
+        }
+        guard case .network(let upstreamMessage) = upstream else {
+            XCTFail("502 must be a network/tunnel error, got \(upstream)")
+            return
+        }
+        XCTAssertTrue(upstreamMessage.contains("Proxy tunnel failure"))
+        XCTAssertTrue(upstreamMessage.contains("proxy.invalid:8080"))
+
+        XCTAssertNil(Transcriber.proxyResponseError(status: 200, endpoint: endpoint))
+        XCTAssertNil(Transcriber.proxyResponseError(status: 400, endpoint: endpoint))
+    }
+
+    // MARK: - Transcriber behaviour
+
+    private func makeProxyTranscriber(
+        transport: ProxyMockTransport, httpProxy: String = "proxy.invalid:8080",
+        proxyUser: String = "", proxyPassword: String = ""
+    ) -> Transcriber {
+        Transcriber(
+            baseURL: "https://api.example/v1/audio/transcriptions",
+            model: "gigaam-v3",
+            apiKey: "test-key",
+            transport: transport,
+            transportKind: "proxy",
+            networkChecker: { true },
+            httpProxy: httpProxy,
+            proxyUser: proxyUser,
+            proxyPassword: proxyPassword,
+            adapterID: "gigaam",
+            retrySleep: { _ in }
+        )
+    }
+
+    @objc func testProxyTransportDoesNotRewriteURL() {
+        let transport = ProxyMockTransport(status: 200, body: Data(#"{"text":"ok"}"#.utf8))
+        let transcriber = makeProxyTranscriber(
+            transport: transport, proxyUser: "alice", proxyPassword: "secret")
+
+        runAsync("testProxyNoRewrite") {
+            let result = try await transcriber.transcribe(wav: self.wavData)
+            XCTAssertEqual(result.text, "ok")
+            guard let request = transport.lastRequest else {
+                XCTFail("No STT request captured")
+                return
+            }
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://api.example/v1/audio/transcriptions",
+                "proxy transport must not rewrite the target URL")
+            XCTAssertNil(
+                request.value(forHTTPHeaderField: "Proxy-Authorization"),
+                "CONNECT proxy auth is answered by the session delegate, not a header")
+        }
+        XCTAssertEqual(transport.requestCount, 1)
+    }
+
+    @objc func testProxyTransportFailsClosedWithoutRequest() {
+        for proxy in ["", "https://proxy.example.com:8080", "not-a-proxy"] {
+            let transport = ProxyMockTransport(status: 200, body: Data(#"{"text":"ok"}"#.utf8))
+            let transcriber = makeProxyTranscriber(transport: transport, httpProxy: proxy)
+            runAsync("testProxyFailClosed-\(proxy)") {
+                do {
+                    _ = try await transcriber.transcribe(wav: self.wavData)
+                    XCTFail("Expected proxy configuration error for \(proxy)")
+                } catch let error as TranscribeError {
+                    guard case .invalidResponse(let message) = error else {
+                        XCTFail("Expected .invalidResponse for \(proxy), got \(error)")
+                        return
+                    }
+                    XCTAssertTrue(message.contains("http_proxy"))
+                }
+            }
+            XCTAssertEqual(
+                transport.requestCount, 0,
+                "invalid proxy must fail before any request (proxy=\(proxy))")
+        }
+    }
+
+    @objc func testProxy407SurfacesAuthenticationError() {
+        let transport = ProxyMockTransport(status: 407, body: Data("proxy auth required".utf8))
+        let transcriber = makeProxyTranscriber(transport: transport)
+
+        runAsync("testProxy407") {
+            do {
+                _ = try await transcriber.transcribe(wav: self.wavData)
+                XCTFail("Expected HTTP 407")
+            } catch let error as TranscribeError {
+                guard case .http(let code, let message) = error else {
+                    XCTFail("Expected .http(407), got \(error)")
+                    return
+                }
+                XCTAssertEqual(code, 407)
+                XCTAssertTrue(message.contains("Proxy authentication failed"))
+            }
+        }
+        XCTAssertEqual(transport.requestCount, 1, "407 is not retryable")
+    }
+}

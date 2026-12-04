@@ -68,6 +68,7 @@ public final class RetryProvider {
       // else request fails normally.
       apiKey: resolveAPIKey(for: provider, activeProviderID: nil),
       proxyKey: provider.proxyKey,
+      transportKind: provider.transport,
       cookieRelayProvider: relay,
       httpProxy: provider.httpProxy,
       proxyUser: provider.proxyUser,

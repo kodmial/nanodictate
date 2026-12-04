@@ -41,18 +41,22 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
 
   /// Транспорт STT (ключ `transport`, корневой или в секции активного
   /// провайдера). Значения: `direct` (пусто) — напрямую; `http` — HTTP-прокси
-  /// (`http_proxy` + опц. `proxy_user`/`proxy_password`); `gateway` — relay
-  /// секрета заголовком (`proxy_key` + `proxy_key_header`); `cookie-relay` —
-  /// прокси с JS-челленджем и вычисляемой `__test`-кукой в памяти.
-  /// Legacy-алиасы старого конфига канонизируются в `cookie-relay`
+  /// (`http_proxy` + опц. `proxy_user`/`proxy_password`); `proxy` — настоящий
+  /// forward-proxy через HTTPS CONNECT (`http_proxy` = `host:port` или
+  /// `http://host:port`, опц. `proxy_user`/`proxy_password`), fail-closed;
+  /// `gateway` — relay секрета заголовком (`proxy_key` + `proxy_key_header`);
+  /// `cookie-relay` — прокси с JS-челленджем и вычисляемой `__test`-кукой в
+  /// памяти. Legacy-алиасы старого конфига канонизируются в `cookie-relay`
   /// (см. `canonicalTransport`).
   public var transport: String = ""
 
-  /// HTTP-прокси (transport == "http"): URL запроса переписывается в
-  /// `<httpProxy>/<полный-исходный-URL>` (схема «URL-как-путь»). Работает
+  /// HTTP-прокси. Для `transport = "http"` URL запроса переписывается в
+  /// `<httpProxy>/<полный-исходный-URL>` (схема «URL-как-путь») и работает
   /// только со схемой `https://` — без неё прокси игнорируется (плоский
-  /// HTTP проксирует аудио и секреты открыто, CWE-319). При
-  /// proxy_user/proxy_password — заголовок `Proxy-Authorization: Basic`.
+  /// HTTP проксирует аудио и секреты открыто, CWE-319). Для
+  /// `transport = "proxy"` это CONNECT-эндпоинт (`host:port` или
+  /// `http://host:port`; `https://` — ошибка конфигурации). При
+  /// proxy_user/proxy_password — Basic-аутентификация прокси.
   public var httpProxy: String = ""
   /// Логин HTTP-прокси (опционально; ключ `proxy_user`).
   public var proxyUser: String = ""
@@ -536,6 +540,12 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
     /// Одновременно legacy-ключи и секции, но без `active_provider`.
     case ambiguousLegacyAndProviders
     case cannotWriteConfig(String, Error?)
+    /// `transport = "proxy"` without a non-empty `http_proxy`.
+    case proxyTransportRequiresProxy(String)
+    /// `transport = "proxy"` with an `https://` `http_proxy` value.
+    case proxyTransportRejectsHTTPS(String)
+    /// `transport = "proxy"` with a malformed `http_proxy` value.
+    case proxyTransportInvalidProxy(String)
 
     public var description: String {
       switch self {
@@ -559,6 +569,15 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
       case let .cannotWriteConfig(path, underlying):
         let msg = underlying?.localizedDescription ?? "unknown error"
         return "Cannot write config '\(path)': \(msg)"
+      case .proxyTransportRequiresProxy(let context):
+        return "transport = \"proxy\" for \(context) requires a non-empty http_proxy "
+          + "(host:port or http://host:port)"
+      case .proxyTransportRejectsHTTPS(let context):
+        return "transport = \"proxy\" for \(context) does not support an https:// "
+          + "http_proxy; use host:port or http://host:port"
+      case .proxyTransportInvalidProxy(let context):
+        return "transport = \"proxy\" for \(context) has an invalid http_proxy; "
+          + "use host:port or http://host:port"
       }
     }
   }
@@ -902,10 +921,62 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
       uploadFormat: uploadFormat
     )
 
+    // Post-parse validation: a TOML line parser may see http_proxy before
+    // transport, so the https:// rejection cannot live at the http_proxy
+    // parse site alone. Runs for every provider section and the root config
+    // before active-provider resolution overwrites the effective fields.
+    try validateProxyTransports(in: config)
     if resolveProvider {
       try resolveActiveProvider(in: &config, legacySTTKeysSeen: legacySTTKeysSeen)
     }
     return config
+  }
+
+  /// Validate every `transport = "proxy"` configuration after the whole file
+  /// has been parsed. Effective values inherit the root config when a provider
+  /// section leaves them empty, matching `apply(_:to:)`.
+  private static func validateProxyTransports(in config: AppConfig) throws {
+    try validateProxyTransport(
+      transport: config.transport,
+      httpProxy: config.httpProxy,
+      proxyUser: config.proxyUser,
+      proxyPassword: config.proxyPassword,
+      context: "the root config")
+    for provider in config.providers {
+      let transport = provider.transport.isEmpty ? config.transport : provider.transport
+      let httpProxy = provider.httpProxy.isEmpty ? config.httpProxy : provider.httpProxy
+      let proxyUser = provider.proxyUser.isEmpty ? config.proxyUser : provider.proxyUser
+      let proxyPassword =
+        provider.proxyPassword.isEmpty ? config.proxyPassword : provider.proxyPassword
+      try validateProxyTransport(
+        transport: transport,
+        httpProxy: httpProxy,
+        proxyUser: proxyUser,
+        proxyPassword: proxyPassword,
+        context: "provider \"\(provider.id)\"")
+    }
+  }
+
+  private static func validateProxyTransport(
+    transport: String,
+    httpProxy: String,
+    proxyUser: String,
+    proxyPassword: String,
+    context: String
+  ) throws {
+    guard transport.lowercased() == "proxy" else { return }
+    let trimmed = httpProxy.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty else {
+      throw AppConfigError.proxyTransportRequiresProxy(context)
+    }
+    do {
+      _ = try ProxyEndpoint.parse(
+        trimmed, username: proxyUser, password: proxyPassword)
+    } catch ProxyEndpointParseError.httpsNotSupported {
+      throw AppConfigError.proxyTransportRejectsHTTPS(context)
+    } catch {
+      throw AppConfigError.proxyTransportInvalidProxy(context)
+    }
   }
 
   /// Нормализованное имя секции: трим whitespace, снятие обрамляющих кавычек,

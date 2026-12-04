@@ -214,6 +214,29 @@ proxy_key
 proxy_key_header
 ```
 
+`transport = "proxy"` routes STT through a real HTTPS-over-CONNECT forward
+proxy (for example a local xray HTTP listener). `http_proxy` accepts
+`host:port` or `http://host:port`; an `https://` value is a configuration
+error. Optional `proxy_user`/`proxy_password` are used for Basic proxy
+authentication. The transport is fail-closed: an empty or invalid
+`http_proxy`, an unreachable proxy, authentication failure (HTTP 407), an
+upstream tunnel failure (HTTP 5xx), a connect timeout, or a TLS handshake
+failure is reported as an error and never falls back to a direct request.
+The request URL is not rewritten (unlike the URL-as-path `transport = "http"`).
+This applies to both single-utterance dictation and batch transcription
+(`nanodictate transcribe <file>` with batch flags such as `--provider`).
+
+```toml
+[providers.groq-via-proxy]
+base_url = "https://api.groq.com/openai/v1/audio/transcriptions"
+model = "whisper-large-v3"
+api_key = ""
+transport = "proxy"
+http_proxy = "proxy.example.com:8080"
+# proxy_user = ""
+# proxy_password = ""
+```
+
 Optional routing can select different providers for chunk segments and the final pass:
 
 ```toml
