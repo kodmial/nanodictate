@@ -308,7 +308,10 @@ jobs:
       runner_os: "${{ needs.resolve-platform.outputs.runner_os }}"
       # Linux OpenCode baseline uses existing portable Rust CI checks;
       # interactive Windows dictation is qualified separately by issue #254.
-      validation_command: "cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test"
+      # macOS tasks are Swift-first: validate the Swift build and the executable
+      # NanoDictateCoreTests runner (never `swift test`) on the macOS runner
+      # instead of silently validating only the untouched Rust sub-crate (#257).
+      validation_command: "${{ needs.resolve-platform.outputs.runner_os == 'macos-15' && 'bash scripts/ci-validation.sh' || 'cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test' }}"
       mode: "${{ inputs.mode }}"
       issue_number: "${{ inputs.issue_number }}"
       pr_number: "${{ inputs.pr_number }}"
