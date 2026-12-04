@@ -106,6 +106,198 @@ the 45-minute job budget.
   configuration. Authenticode is reported separately as `VALID` or
   `UNVERIFIED`; a passing install never implies a signed build.
 
+## Hosted real-dictation qualification (opt-in, issue #254)
+
+`windows.yml` and the published-distribution smoke prove installation,
+configuration and synthetic/smoke behavior; they do not prove real interactive
+dictation. `.github/workflows/windows-real-dictation.yml` is the separate,
+opt-in qualification for the real product path on a standard GitHub-hosted
+`windows-latest` runner:
+
+1. install the actual published installer (or an exact-commit candidate built
+   by the same workflow) and start exactly one background agent;
+2. focus Notepad and inject a real Double-Alt through `SendInput`, which the
+   product's `WH_KEYBOARD_LL` hook receives;
+3. observe the transient HUD, distinguish the 178-point recording panel from
+   the 150-point starting/error panel, and capture BMP evidence;
+4. enumerate MMDevice endpoints, require an active virtual capture endpoint
+   that is the product's **default console capture endpoint**, and render a
+   test-owned spoken WAV into the paired virtual render endpoint;
+5. stop dictation through the product hotkey, let the configured real STT
+   provider answer, and assert the normalized phrase in the focused editor
+   (classic Edit text or a clipboard round-trip). The harness seeds the test
+   document with a run-unique marker and requires it in the read text, so a
+   different Notepad tab that becomes active only during the clipboard
+   round-trip can never satisfy the assertion.
+
+The workflow is `workflow_dispatch` only, read-only (`contents: read`), has no
+schedule/push/pull-request trigger, is not a required check, and never installs
+a driver, reboots the runner, uses credentials or mocks a transcript/provider
+response. A probe-only dispatch skips the GUI contract-test step so a runner
+that cannot pass the interactive focus checks still records its session and
+audio facts; full qualification runs keep that contract gate, and the separate
+contract workflow is unchanged. It is opt-in; the issue's admission policy
+reserves dispatch for the maintainer automation, and GitHub only registers
+`workflow_dispatch` workflows that exist on the default branch. The first
+dispatch therefore happens after this file is merged to `main`:
+
+```bash
+gh workflow run windows-real-dictation.yml -f source=published
+gh workflow run windows-real-dictation.yml -f probe_only=true
+gh workflow run windows-real-dictation.yml -f source=published \
+  -f phrase_text="quick brown fox jumps" \
+  -f phrase_wav="qualification-input/phrase.wav" \
+  -f config_path="qualification-input/config.toml"
+```
+
+`phrase_text` must match what the supplied WAV actually says, because the
+assertion compares the editor text against it. Both paths are
+repository-relative and must stay outside `windows/artifacts/real-dictation/`
+and `windows/artifacts/installer-logs/`, which the workflow uploads as
+evidence; a config file inside either directory is rejected before the harness
+starts.
+
+Dispatching the same workflow against a feature branch before that merge is
+rejected with HTTP 404 ("workflow ... not found on the default branch"). That
+is a registration limitation, not a runner result: it neither proves nor
+excludes an interactive desktop or a virtual capture endpoint.
+
+For a full audio assertion the spoken phrase must be intelligible to the
+configured model. The keyless default provider uses a Russian model, while
+hosted Windows SAPI voices are typically English-only; supply a test-owned
+`phrase_wav` (16-bit PCM) and/or a non-secret `config_path` that matches the
+provider language when the defaults do not. Both paths must resolve inside the
+checkout, and `config_path` must never contain credentials or point into an
+uploaded evidence directory. The harness copies it to `%APPDATA%`, preserves
+and restores any existing `%APPDATA%\NanoDictate\config.toml` in its cleanup
+path (including failures), and removes only the test copy when no file existed
+before.
+
+Window screenshots count as window evidence only when `PrintWindow` captured
+the window. If that capture fails or times out, the harness discards the
+screen-region fallback instead of uploading it, because it can show an
+overlapping window or unrelated desktop content. The harness never captures
+the full desktop.
+
+A full run requires an isolated interactive desktop. Before sending Double-Alt
+the harness enumerates visible top-level windows and refuses to start when any
+application window other than the harness, the test editor, the launched
+product agent or a known shell surface is present. The test editor itself is
+excluded from that enumeration, so the harness also inspects its UI Automation
+tab structure and refuses to start unless the window has no tab container or
+exposes exactly one tab whose name is this run's unique document; an editor
+with another open tab could receive the provider result and is treated as a
+shared insertion target. The harness repeats the desktop check and the
+single-document check immediately before the Return hotkey, and again after the
+provider completes, so it never reports a verified insertion into a target that
+stopped being isolated. Tab inspection that fails closed is reported as not
+isolated. An event-driven foreground guard is installed before the Return
+hotkey; it watches foreground and title changes and sends Escape as soon as the
+test document stops owning the foreground. The same guard installs a low-level
+keyboard hook while it is active: because the product inserts with `SendInput`,
+injected insertion keystrokes are discarded if the foreground or active tab is
+no longer this run's document, even if the asynchronous Escape cancellation has
+not been processed yet. Escape itself is always passed through so the product
+can still cancel. Windows can silently remove a low-level hook whose callback
+times out, so the harness injects a harmless F24 probe immediately before
+Return and again after provider completion; both probes must be acknowledged by
+the guard hook, and a missing acknowledgement cancels the recording instead of
+crediting insertion. In addition, the guard acquires the system foreground lock
+until every launched agent is confirmed gone, so another process cannot use
+`SetForegroundWindow` to take the insertion target even if Windows removes the
+keyboard hook. Windows clears the lock when the user takes foreground action,
+and the harness unlocks it after agent termination. A rejected lock is treated
+as a cancelled recording. This protects an unattended qualification; a local
+full run still must use a dedicated session because user input intentionally
+breaks the lock.
+
+The Windows contract-test step also exercises the real interop rather than only
+the stubbed guard and job used by the harness scenarios. It opens a unique test
+editor, focuses it, acquires the foreground lock with Notepad foreground, and
+requires the real low-level hook to acknowledge a probe. It then removes that
+real hook while the guard and lock stay active and requires the next probe to
+detect the loss, so a silently removed hook during provider completion cannot
+be mistaken for a healthy one. A separate holder process owns a real guard and a
+kill-on-close job with an assigned child that samples attempts to focus a
+test-owned second target and inject a real Return while the holder is alive and
+continues sampling after it disappears, recording each sampled attempt with no
+grace period. The holder acquires the foreground lock before the target is
+started, because the lock is only granted while the holder may set the
+foreground window; this ordering also keeps the target from taking the editor's
+foreground. The holder only reports readiness after the child is watching it and
+the real guard holds the foreground, so force-terminating that holder closes the
+kill-on-close job that owns the child. The sampled post-exit attempts and marker
+remain empty, and the second target observes no inserted input in the sampled
+window. These are sampled observations; they do not establish whether guard
+removal or child exit happened first. A passed-through Escape is the guard's
+cancellation key, not insertion content. A control then focuses that target and
+injects Return to prove the observation is live and the guard is gone. The check
+also verifies that closing a kill-on-close job terminates its assigned child
+during normal teardown. If the session has no interactive input desktop, the
+guard portion is skipped and the job-only portion still runs.
+
+If the graceful stop leaves a process behind, the harness
+terminates and closes the kill-on-close job while the guard is still active,
+then waits for every launched process to exit instead of relying on harness
+teardown ordering. If the harness itself is forcibly terminated, Windows
+closes the kill-on-close job handle with the process. The real interop test
+verifies that the assigned child is terminated and that its sampled attempts
+show no action after the holder exits; a control Return after exit confirms the
+guard is gone.
+The contract tests also drive the playback stop path with a last-moment target
+loss and require Escape cancellation without Return. The no-route path never
+sends Return: it sends Escape and waits for the HUD to hide, preserving only the
+GUI verdict. The foreground is also rechecked synchronously after the desktop
+and tab inspections and immediately before Return. Close other
+applications and close other Notepad tabs, or use a dedicated Windows session,
+for a local full run.
+
+`probe_only` records the session/desktop/audio-endpoint facts without
+installing or launching the product. It reports `NOT VERIFIED / PROBE ONLY` as
+a diagnostic, not as a qualification verdict. A full run without an interactive
+input desktop records that limitation and stops before downloading or
+installing the product. A full run uploads
+`windows/artifacts/real-dictation/` (`evidence.json`, `summary.md`, verified
+HUD window screenshots, the synthesized phrase WAV) plus installer logs, and exits
+nonzero unless the status is `FULL E2E VERIFIED`, so a green job cannot be
+mistaken for real dictation. The job summary and the artifact report exactly
+one status:
+
+- `FULL E2E VERIFIED` — install, foreground editor, real Double-Alt, recording
+  HUD, virtual capture into genuine WASAPI capture, real STT and insertion all
+  observed;
+- `PARTIAL VERIFIED` — one complete leg was observed: the full GUI activation
+  path through the recording-phase HUD, or the full audio/STT/insertion path,
+  with the remaining segments named. A HUD that only reaches the
+  starting/error phase proves the hook fired, not that capture ran, and is not
+  a partial GUI leg;
+- `NOT VERIFIED / HOSTED RUNNER BLOCKED` — no complete leg was observed (for
+  example no interactive input desktop or no virtual capture endpoint). The
+  observed limitation and the failing proof are recorded.
+
+A per-segment PASS only means that step was observed; only the reported status
+and attached evidence count as qualification. A purely synthetic pass, a loaded
+audio fixture and a mocked transcript are never accepted as verification.
+
+**Current status: `NOT VERIFIED` — no hosted real-dictation qualification run
+has been observed as of 2026-11-16.** The required DoD status cannot be applied
+yet because no runner was observed: on 2026-11-16 the implementation branch
+contained this workflow but `main` did not, and
+`gh workflow run windows-real-dictation.yml --ref opencode/429-checkpoint-opencode-429-issue-issue254-gen-1`
+was rejected with HTTP 404 ("workflow ... not found on the default branch").
+GitHub only registers `workflow_dispatch` workflows from the default branch, so
+the first probe and full qualification must follow the merge. This is a
+workflow-registration blocker, not `NOT VERIFIED / HOSTED RUNNER BLOCKED`:
+no interactive desktop, audio endpoint, provider or insertion capability has
+been tested or excluded. There is no run URL, tested build, screenshot or log
+to cite yet, and neither `FULL E2E VERIFIED` nor `PARTIAL VERIFIED` may be
+claimed. The unverified segments are the entire path: real installer launch
+and background agent, foreground Notepad, real Double-Alt hotkey delivery,
+recording HUD, virtual capture into the product's genuine WASAPI input, real
+STT response and focused-editor insertion. The physical Windows 10/11 desktop
+checklist below remains mandatory for hardware, privacy, device-loss and
+insertion parity.
+
 ## Evidence status by stage
 
 | Stage | Automated evidence | Physical Windows status |
@@ -120,10 +312,13 @@ the 45-minute job budget.
 | WASAPI microphone, privacy denial, device loss | Classifier and synthetic pipeline tests | **Outstanding real device/privacy check** |
 | STT request/response and failover | Mock transport and Rust policy vectors | Live provider over real network **outstanding** |
 | Unicode/Russian/emoji insertion, undo, clipboard | Sender/chunk/undo tests | **Outstanding real focused-app check** |
+| Hosted real-dictation path (#254) | Opt-in `windows-real-dictation.yml`: install, real Double-Alt, HUD, virtual capture, real STT, editor assertion | `NOT VERIFIED` — dispatch blocked until the workflow is registered on `main`; no hosted run observed |
 
 Do not infer supported hardware behavior from `doctor`, the ZIP smoke, a
 virtual audio device or a hosted runner. Record a real Windows 10 and Windows
-11 desktop run before claiming it.
+11 desktop run before claiming it. The opt-in hosted qualification above only
+reports what that hosted runner observed; it never substitutes for the
+physical checklist.
 
 ## Manual hardware checklist
 
