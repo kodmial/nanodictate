@@ -1166,7 +1166,8 @@ try {
             }
 
             # Simulate the harness being forcibly terminated while its real
-            # guard and kill-on-close job are active. The assigned child records
+            # guard and kill-on-close job are active. The assigned child keeps
+            # attempting an action throughout the holder's teardown and records
             # activity immediately after the holder disappears, with no grace
             # period, so the test only passes when the OS terminates that child
             # first and no action can occur after the guard is lost.
@@ -1183,16 +1184,21 @@ try {
                 $terminationReadyFile = Join-Path $terminationRoot 'guard.ready'
                 $terminationErrorFile = Join-Path $terminationRoot 'holder.error'
                 $terminationMarker = Join-Path $terminationRoot 'agent-acted'
+                $terminationAttemptFile = Join-Path $terminationRoot 'agent-attempts.log'
                 Set-Content -LiteralPath $terminationChildScript -Encoding utf8 -Value @'
-param([int]$ParentPid, [string]$Marker, [string]$ArmedFile)
+param([int]$ParentPid, [string]$Marker, [string]$ArmedFile, [string]$AttemptFile)
 $parent = [System.Diagnostics.Process]::GetProcessById($ParentPid)
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 [System.IO.File]::WriteAllText($ArmedFile, 'armed')
-if ($parent.WaitForExit(120000)) {
-    # Record activity immediately after the holder exits. The job must
-    # terminate this child before it can act; a blind delay here would hide
-    # a slow kill.
-    [System.IO.File]::WriteAllText($Marker, 'parent-exited-before-child-was-killed')
+# Keep attempting throughout holder teardown, not only after WaitForExit.
+# The job must terminate this child before it can act, so the first post-exit
+# attempt must never appear; a blind delay here would hide a slow kill.
+while (-not $parent.HasExited) {
+    [System.IO.File]::AppendAllText($AttemptFile, "alive:$($stopwatch.ElapsedTicks)`n")
+    Start-Sleep -Milliseconds 5
 }
+[System.IO.File]::AppendAllText($AttemptFile, "after-exit:$($stopwatch.ElapsedTicks)`n")
+[System.IO.File]::WriteAllText($Marker, 'parent-exited-before-child-was-killed')
 '@
                 Set-Content -LiteralPath $terminationHolderScript -Encoding utf8 -Value @'
 param(
@@ -1200,6 +1206,7 @@ param(
     [string]$ChildScript,
     [string]$PidFile,
     [string]$ArmedFile,
+    [string]$AttemptFile,
     [string]$ReadyFile,
     [string]$MarkerFile,
     [string]$ErrorFile,
@@ -1217,7 +1224,8 @@ try {
     # window that takes the foreground from the guarded editor.
     $child = Start-Process -FilePath (Get-Process -Id $PID).Path `
         -ArgumentList @('-NoProfile', '-File', "`"$ChildScript`"", '-ParentPid', [string]$PID,
-            '-Marker', "`"$MarkerFile`"", '-ArmedFile', "`"$ArmedFile`"") `
+            '-Marker', "`"$MarkerFile`"", '-ArmedFile', "`"$ArmedFile`"",
+            '-AttemptFile', "`"$AttemptFile`"") `
         -NoNewWindow -PassThru
     $job.Assign([int]$child.Id)
     Set-Content -LiteralPath $PidFile -Value $child.Id
@@ -1269,6 +1277,7 @@ try {
                     -ArgumentList @('-NoProfile', '-File', "`"$terminationHolderScript`"",
                         '-ModulePath', "`"$modulePath`"", '-ChildScript', "`"$terminationChildScript`"",
                         '-PidFile', "`"$terminationPidFile`"", '-ArmedFile', "`"$terminationArmedFile`"",
+                        '-AttemptFile', "`"$terminationAttemptFile`"",
                         '-ReadyFile', "`"$terminationReadyFile`"", '-ErrorFile', "`"$terminationErrorFile`"",
                         '-MarkerFile', "`"$terminationMarker`"", '-TargetHandle', [string]$guardWindow.Handle,
                         '-TitlePattern', [string]([regex]::Escape($guardStem))) -NoNewWindow -PassThru
@@ -1326,9 +1335,20 @@ try {
                         Assert-True 'forced termination of the harness kills the guarded agent' `
                             $terminationChildGone "assigned process $terminationChildPid survived the forced holder termination"
                         Start-Sleep -Milliseconds 500
+                        $terminationAttempts = @(if (Test-Path -LiteralPath $terminationAttemptFile -PathType Leaf) {
+                            Get-Content -LiteralPath $terminationAttemptFile
+                        })
+                        $terminationAliveAttempts = @($terminationAttempts |
+                            Where-Object { $_ -like 'alive:*' })
+                        $terminationAfterExitAttempts = @($terminationAttempts |
+                            Where-Object { $_ -like 'after-exit:*' })
+                        Assert-True 'forced termination test observes the assigned agent attempting throughout holder teardown' `
+                            ($terminationAliveAttempts.Count -gt 0) `
+                            'the assigned agent never attempted an action before the holder exited'
                         Assert-True 'the guarded agent cannot act after the guard holder is gone' `
-                            (-not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
-                            'the assigned agent wrote a marker after the guard holder was force-terminated'
+                            ($terminationAfterExitAttempts.Count -eq 0 -and
+                                -not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
+                            'the assigned agent recorded an action after the guard holder was force-terminated'
                     }
                 } finally {
                     if (-not $terminationHolder.HasExited) {
@@ -1683,6 +1703,7 @@ function New-RealDictationForegroundGuard {
     if ($env:ND_TEST_GUARD_EVENTS) {
         Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'guard-create'
     }
+    $script:RealDictationTestGuardCheckCount = 0
     $guard = [pscustomobject]@{
         ForegroundLost = $false
         CancelSent = $false
@@ -1695,7 +1716,14 @@ function New-RealDictationForegroundGuard {
         return 0
     }
     $guard | Add-Member -MemberType ScriptMethod -Name Start -Value { }
-    $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { return $true }
+    $guard | Add-Member -MemberType ScriptMethod -Name CheckNow -Value {
+        $script:RealDictationTestGuardCheckCount++
+        if ($env:ND_TEST_GUARD_INACTIVE_BEFORE_RETURN -and
+            $script:RealDictationTestGuardCheckCount -eq 2) {
+            return $false
+        }
+        return $true
+    }
     $guard | Add-Member -MemberType ScriptMethod -Name VerifyKeyboardHook -Value {
         param([int]$TimeoutMilliseconds)
         $script:RealDictationTestHookProbeCount++
@@ -1791,8 +1819,8 @@ function Send-RealDictationDoubleAlt {
 }
 function Send-RealDictationKey {
     param([string]$Key)
-    if ($env:ND_TEST_GUARD_EVENTS -and $Key -eq 'escape') {
-        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value 'escape'
+    if ($env:ND_TEST_GUARD_EVENTS -and $Key -in @('return', 'escape')) {
+        Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value $Key
     }
     if ($env:ND_TEST_GUARD_LOST_AT_COMPLETION -and $script:RealDictationTestGuard -and
         $Key -eq 'return') {
@@ -1979,6 +2007,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_STARTUP_ENTRY_MODE = $env:ND_TEST_STARTUP_ENTRY_MODE
         ND_TEST_AUDIO_ROUTE = $env:ND_TEST_AUDIO_ROUTE
         ND_TEST_GUARD_LOST_AT_COMPLETION = $env:ND_TEST_GUARD_LOST_AT_COMPLETION
+        ND_TEST_GUARD_INACTIVE_BEFORE_RETURN = $env:ND_TEST_GUARD_INACTIVE_BEFORE_RETURN
         ND_TEST_GUARD_HOOK_FAILURE = $env:ND_TEST_GUARD_HOOK_FAILURE
         ND_TEST_GUARD_LOCK_FAILURE = $env:ND_TEST_GUARD_LOCK_FAILURE
         ND_TEST_GUARD_UNLOCK_FAILURE = $env:ND_TEST_GUARD_UNLOCK_FAILURE
@@ -1996,6 +2025,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_EDITOR_TABS = ''
         $env:ND_TEST_AUDIO_ROUTE = ''
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_GUARD_INACTIVE_BEFORE_RETURN = ''
         $env:ND_TEST_GUARD_HOOK_FAILURE = ''
         $env:ND_TEST_GUARD_LOCK_FAILURE = ''
         $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''
@@ -2618,6 +2648,96 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             }
         }
 
+        # A focus change immediately before Return must cancel both stop paths
+        # without requesting transcription. The guard's second synchronous
+        # check models the last-moment target loss after the desktop and tab
+        # inspections have completed.
+        $inactiveScenarios = @(
+            @{ Name = 'playback path target lost before Return'; AudioRoute = 'virtual'; Segment = 'test-owned editor tab active before requesting transcription' }
+            @{ Name = 'no-route path target lost before Return'; AudioRoute = ''; Segment = 'test-owned editor tab active before stopping dictation' }
+        )
+        foreach ($scenario in $inactiveScenarios) {
+            $inactiveRoot = Join-Path $failureRoot ('inactive-before-return-' + [guid]::NewGuid().ToString('N'))
+            $inactiveAppData = Join-Path $inactiveRoot 'appdata'
+            $inactiveLocalAppData = Join-Path $inactiveRoot 'localappdata'
+            $inactiveTemp = Join-Path $inactiveRoot 'temp'
+            $inactiveEvidence = Join-Path $inactiveRoot 'evidence'
+            $inactiveLogs = Join-Path $inactiveRoot 'logs'
+            New-Item -ItemType Directory -Force -Path `
+                $inactiveAppData, $inactiveLocalAppData, $inactiveTemp, `
+                $inactiveEvidence, $inactiveLogs | Out-Null
+            $env:APPDATA = $inactiveAppData
+            $env:LOCALAPPDATA = $inactiveLocalAppData
+            $env:RUNNER_TEMP = $inactiveTemp
+            $env:TMPDIR = $inactiveTemp
+            $env:TMP = $inactiveTemp
+            $env:TEMP = $inactiveTemp
+            $env:ND_TEST_INSTALLER_CONFIG = Join-Path $inactiveAppData 'NanoDictate\config.toml'
+            $env:ND_TEST_INSTALLER_MARKER = ''
+            $env:ND_TEST_INSTALLER_PARTIAL = ''
+            $env:ND_TEST_INSTALLER_PARTIAL_MARKER = ''
+            $env:ND_TEST_INSTALLER_SUCCESS = '1'
+            $env:ND_TEST_AUDIO_PROBE_MODE = ''
+            $env:ND_TEST_AUDIO_ROUTE = $scenario.AudioRoute
+            $env:ND_TEST_REGISTERED_INSTALL_LOCATION = ''
+            $env:ND_TEST_REGISTERED_INSTALL_ERROR_MARKER = ''
+            $env:ND_TEST_EXTRA_DESKTOP_WINDOW = ''
+            $env:ND_TEST_EDITOR_TABS = ''
+            $env:ND_TEST_STARTUP_ENTRY_MODE = ''
+            $env:ND_TEST_EDITOR_PHRASE = 'two words'
+            $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+            $env:ND_TEST_GUARD_INACTIVE_BEFORE_RETURN = '1'
+            $env:ND_TEST_GUARD_HOOK_FAILURE = ''
+            $env:ND_TEST_GUARD_LOCK_FAILURE = ''
+            $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''
+            $env:ND_TEST_GUARD_INSERTION_ACTIVE = ''
+            $env:ND_TEST_GUARD_RESUME_AFTER_QUIET = ''
+            $env:ND_TEST_HUD_IGNORE_RETURN = ''
+            $env:ND_TEST_HUD_WAIT_THROW = ''
+            $inactiveEventsPath = Join-Path $inactiveRoot 'guard-events.log'
+            $env:ND_TEST_GUARD_EVENTS = $inactiveEventsPath
+            & $pwshPath -NoProfile -File $harnessCopy `
+                -Source candidate -InstallerPath $fakeInstaller `
+                -PhraseText 'two words' -EvidenceDirectory $inactiveEvidence `
+                -LogDirectory $inactiveLogs *> (Join-Path $inactiveRoot 'harness.log')
+            $inactiveExitCode = $LASTEXITCODE
+            $env:ND_TEST_GUARD_INACTIVE_BEFORE_RETURN = ''
+            $env:ND_TEST_GUARD_EVENTS = ''
+            Assert-Equal "$($scenario.Name): harness reports partial verification" `
+                $inactiveExitCode 2
+            $inactiveEvents = @(if (Test-Path -LiteralPath $inactiveEventsPath -PathType Leaf) {
+                Get-Content -LiteralPath $inactiveEventsPath
+            })
+            Assert-True "$($scenario.Name): Return is never sent after the target is lost" `
+                ([Array]::IndexOf($inactiveEvents, 'return') -lt 0) `
+                "guard events: $($inactiveEvents -join ', ')"
+            Assert-True "$($scenario.Name): Escape cancels the unsafe recording" `
+                ([Array]::IndexOf($inactiveEvents, 'escape') -ge 0) `
+                "guard events: $($inactiveEvents -join ', ')"
+            $inactiveEvidencePath = Join-Path $inactiveEvidence 'evidence.json'
+            Assert-True "$($scenario.Name): harness writes evidence" `
+                (Test-Path -LiteralPath $inactiveEvidencePath -PathType Leaf) 'evidence.json is missing'
+            if (Test-Path -LiteralPath $inactiveEvidencePath -PathType Leaf) {
+                $inactiveEvidenceJson = Get-Content -LiteralPath $inactiveEvidencePath -Raw | ConvertFrom-Json
+                $inactiveSegments = @($inactiveEvidenceJson.segments |
+                    Where-Object { $_.name -eq $scenario.Segment })
+                Assert-True "$($scenario.Name): evidence records the lost target" `
+                    ($inactiveSegments.Count -eq 1 -and -not $inactiveSegments[0].observed) `
+                    'the stop-path target segment is missing or was credited'
+                Assert-True "$($scenario.Name): evidence names the cancellation reason" `
+                    (@($inactiveEvidenceJson.limitations |
+                        Where-Object { $_ -match 'lost the foreground before' }).Count -eq 1) `
+                    'the evidence does not record the last-moment target loss'
+                if ($scenario.AudioRoute -eq 'virtual') {
+                    $inactiveInserted = @($inactiveEvidenceJson.segments |
+                        Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
+                    Assert-True "$($scenario.Name): insertion remains unverified" `
+                        ($inactiveInserted.Count -eq 1 -and -not $inactiveInserted[0].observed) `
+                        'a cancelled recording must not credit insertion'
+                }
+            }
+        }
+
         # If the stop hotkey does not hide the HUD, the harness must request
         # cancellation while the foreground guard is still active, then dispose
         # the guard only after the product acknowledges the cancel. Exercise
@@ -2958,6 +3078,7 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
 
         $env:ND_TEST_AUDIO_ROUTE = ''
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_GUARD_INACTIVE_BEFORE_RETURN = ''
         $env:ND_TEST_GUARD_HOOK_FAILURE = ''
         $env:ND_TEST_GUARD_LOCK_FAILURE = ''
         $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''

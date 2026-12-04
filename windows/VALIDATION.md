@@ -215,9 +215,10 @@ requires the real low-level hook to acknowledge a probe. It then removes that
 real hook while the guard and lock stay active and requires the next probe to
 detect the loss, so a silently removed hook during provider completion cannot
 be mistaken for a healthy one. A separate holder process owns a real guard and a
-kill-on-close job with an assigned child that records activity immediately after
-the holder disappears, with no grace period. The holder only reports readiness
-after the child is watching it and the real guard holds the foreground, so
+kill-on-close job with an assigned child that keeps attempting an action
+throughout the holder's teardown and records activity immediately after the
+holder disappears, with no grace period. The holder only reports readiness after
+the child is watching it and the real guard holds the foreground, so
 force-terminating that holder must terminate the child before it can act and no
 action can occur after the guard is gone. The check also verifies that closing a
 kill-on-close job terminates its assigned child during normal teardown. If the
@@ -230,7 +231,9 @@ then waits for every launched process to exit instead of relying on harness
 teardown ordering. If the harness itself is forcibly terminated, Windows
 closes the kill-on-close job handle with the process, and the real interop
 test proves that an assigned child cannot act after the guard holder is gone.
-The foreground is also rechecked synchronously after the desktop and tab
+The contract tests also drive both the playback and no-route stop paths with a
+last-moment target loss and require Escape cancellation without Return. The
+foreground is also rechecked synchronously after the desktop and tab
 inspections and immediately before Return. Close other
 applications and close other Notepad tabs, or use a dedicated Windows session,
 for a local full run.
