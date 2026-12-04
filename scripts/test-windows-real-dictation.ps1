@@ -873,6 +873,10 @@ Assert-Contains 'harness verifies the guard hook again after provider completion
     $harness '$hookHealthyAfterCompletion = $guard.VerifyKeyboardHook(500)'
 Assert-Match 'harness withholds insertion credit when the guard hook stops answering' `
     $harness '(?s)\$null -eq \$waitError -and \$hookHealthyAfterCompletion -eq \$true'
+Assert-Contains 'harness reports a foreground-lock release failure as cleanup failure' `
+    $harness 'could not release its foreground lock'
+Assert-Contains 'harness fails closed when the guard does not acquire the foreground lock' `
+    $harness 'did not acquire the foreground lock'
 Assert-Contains 'harness cancels when the foreground guard reports a loss' `
     $harness '$guard.CancelSent'
 Assert-Contains 'harness fails closed when the foreground guard cannot be installed' `
@@ -1336,6 +1340,7 @@ function New-RealDictationForegroundGuard {
     $guard = [pscustomobject]@{
         ForegroundLost = $false
         CancelSent = $false
+        ForegroundLocked = -not [bool]$env:ND_TEST_GUARD_LOCK_FAILURE
     }
     $guard | Add-Member -MemberType ScriptProperty -Name LastInjectedInputMilliseconds -Value {
         if ($env:ND_TEST_GUARD_INSERTION_ACTIVE) {
@@ -1367,6 +1372,9 @@ function New-RealDictationForegroundGuard {
             }
             $eventName = if ($agentAlive) { 'dispose-agent-alive' } else { 'dispose' }
             Add-Content -LiteralPath $env:ND_TEST_GUARD_EVENTS -Value $eventName
+        }
+        if ($env:ND_TEST_GUARD_UNLOCK_FAILURE) {
+            throw 'simulated foreground lock release failure'
         }
     }
     $script:RealDictationTestGuard = $guard
@@ -1626,6 +1634,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         ND_TEST_AUDIO_ROUTE = $env:ND_TEST_AUDIO_ROUTE
         ND_TEST_GUARD_LOST_AT_COMPLETION = $env:ND_TEST_GUARD_LOST_AT_COMPLETION
         ND_TEST_GUARD_HOOK_FAILURE = $env:ND_TEST_GUARD_HOOK_FAILURE
+        ND_TEST_GUARD_LOCK_FAILURE = $env:ND_TEST_GUARD_LOCK_FAILURE
+        ND_TEST_GUARD_UNLOCK_FAILURE = $env:ND_TEST_GUARD_UNLOCK_FAILURE
         ND_TEST_EDITOR_PHRASE = $env:ND_TEST_EDITOR_PHRASE
         ND_TEST_HUD_IGNORE_RETURN = $env:ND_TEST_HUD_IGNORE_RETURN
         ND_TEST_GUARD_EVENTS = $env:ND_TEST_GUARD_EVENTS
@@ -1640,6 +1650,9 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         $env:ND_TEST_EDITOR_TABS = ''
         $env:ND_TEST_AUDIO_ROUTE = ''
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_GUARD_HOOK_FAILURE = ''
+        $env:ND_TEST_GUARD_LOCK_FAILURE = ''
+        $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''
         $env:ND_TEST_EDITOR_PHRASE = ''
         $env:ND_TEST_HUD_IGNORE_RETURN = ''
         $env:ND_TEST_GUARD_EVENTS = ''
@@ -2147,10 +2160,12 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         # credited as an insertion. Run the complete stubbed path once as a
         # control and once with the guard reporting the loss during completion.
         $guardScenarios = @(
-            @{ Name = 'insertion target held through provider completion'; Lost = $false; HookFailure = ''; ExitCode = 0 }
-            @{ Name = 'focus change during provider completion'; Lost = $true; HookFailure = ''; ExitCode = 2 }
-            @{ Name = 'guard hook silently removed before Return'; Lost = $false; HookFailure = 'before'; ExitCode = 2 }
-            @{ Name = 'guard hook silently removed after Return'; Lost = $false; HookFailure = 'after'; ExitCode = 2 }
+            @{ Name = 'insertion target held through provider completion'; Lost = $false; HookFailure = ''; LockFailure = ''; UnlockFailure = ''; ExitCode = 0 }
+            @{ Name = 'focus change during provider completion'; Lost = $true; HookFailure = ''; LockFailure = ''; UnlockFailure = ''; ExitCode = 2 }
+            @{ Name = 'guard hook silently removed before Return'; Lost = $false; HookFailure = 'before'; LockFailure = ''; UnlockFailure = ''; ExitCode = 2 }
+            @{ Name = 'guard hook silently removed after Return'; Lost = $false; HookFailure = 'after'; LockFailure = ''; UnlockFailure = ''; ExitCode = 2 }
+            @{ Name = 'foreground lock unavailable'; Lost = $false; HookFailure = ''; LockFailure = '1'; UnlockFailure = ''; ExitCode = 2 }
+            @{ Name = 'foreground lock release failure'; Lost = $false; HookFailure = ''; LockFailure = ''; UnlockFailure = '1'; ExitCode = 1 }
         )
         foreach ($scenario in $guardScenarios) {
             $guardRoot = Join-Path $failureRoot ('guard-' + [guid]::NewGuid().ToString('N'))
@@ -2183,6 +2198,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
             $env:ND_TEST_EDITOR_PHRASE = 'two words'
             $env:ND_TEST_GUARD_LOST_AT_COMPLETION = if ($scenario.Lost) { '1' } else { '' }
             $env:ND_TEST_GUARD_HOOK_FAILURE = $scenario.HookFailure
+            $env:ND_TEST_GUARD_LOCK_FAILURE = $scenario.LockFailure
+            $env:ND_TEST_GUARD_UNLOCK_FAILURE = $scenario.UnlockFailure
             & $pwshPath -NoProfile -File $harnessCopy `
                 -Source candidate -InstallerPath $fakeInstaller `
                 -PhraseText 'two words' -EvidenceDirectory $guardEvidence `
@@ -2200,7 +2217,20 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
                     Where-Object { $_.name -eq 'insertion target held through provider completion' })
                 $insertedSegments = @($guardSegments |
                     Where-Object { $_.name -eq 'real STT phrase inserted in Notepad' })
-                if ($scenario.HookFailure) {
+                if ($scenario.UnlockFailure) {
+                    Assert-True "$($scenario.Name): evidence records the release failure" `
+                        (@($guardEvidenceJson.limitations |
+                            Where-Object { $_.Contains('could not release its foreground lock') }).Count -eq 1) `
+                        'the evidence does not record the foreground-lock release failure'
+                } elseif ($scenario.LockFailure) {
+                    Assert-True "$($scenario.Name): the phrase is not credited" `
+                        ($insertedSegments.Count -eq 1 -and -not $insertedSegments[0].observed) `
+                        'an unavailable foreground lock must not credit insertion'
+                    Assert-True "$($scenario.Name): evidence records the missing foreground lock" `
+                        (@($guardEvidenceJson.limitations |
+                            Where-Object { $_.Contains('did not acquire the foreground lock') }).Count -eq 1) `
+                        'the evidence does not record the missing foreground lock'
+                } elseif ($scenario.HookFailure) {
                     Assert-True "$($scenario.Name): the phrase is not credited" `
                         ($insertedSegments.Count -eq 1 -and -not $insertedSegments[0].observed) `
                         'a removed keyboard hook must not credit insertion'
@@ -2248,6 +2278,8 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
         # both the playback and no-route stop paths and prove that a timed-out
         # stop cannot credit an insertion.
         $env:ND_TEST_GUARD_HOOK_FAILURE = ''
+        $env:ND_TEST_GUARD_LOCK_FAILURE = ''
+        $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''
         $stopTimeoutScenarios = @(
             @{ Name = 'playback stop timeout'; AudioRoute = 'virtual'; ExpectInsertion = $true }
             @{ Name = 'no-route stop timeout'; AudioRoute = ''; ExpectInsertion = $false }
@@ -2580,6 +2612,9 @@ Export-ModuleMember -Function 'Invoke-BoundedInstallerProcess', 'Stop-NanoDictat
 
         $env:ND_TEST_AUDIO_ROUTE = ''
         $env:ND_TEST_GUARD_LOST_AT_COMPLETION = ''
+        $env:ND_TEST_GUARD_HOOK_FAILURE = ''
+        $env:ND_TEST_GUARD_LOCK_FAILURE = ''
+        $env:ND_TEST_GUARD_UNLOCK_FAILURE = ''
         $env:ND_TEST_EDITOR_PHRASE = ''
         $env:ND_TEST_HUD_IGNORE_RETURN = ''
         $env:ND_TEST_GUARD_EVENTS = ''
@@ -2744,6 +2779,14 @@ Assert-Contains 'interop acknowledges the injected hook probe from the callback'
     $interop 'ProbeExtraInfoBase'
 Assert-Contains 'interop removes the insertion filter when the guard is disposed' `
     $interop 'UnhookWindowsHookEx'
+Assert-Contains 'interop holds a foreground lock during provider completion' `
+    $interop 'LockSetForegroundWindow'
+Assert-Contains 'interop uses the foreground-lock code' `
+    $interop 'LsfwLock'
+Assert-Contains 'interop exposes whether the foreground lock is held' `
+    $interop 'ForegroundLocked'
+Assert-Contains 'interop releases the foreground lock after the input filter is removed' `
+    $interop 'Native.UnlockForegroundWindow()'
 Assert-Contains 'interop enumerates all visible desktop windows' `
     $interop 'FindDesktopWindows'
 Assert-Contains 'interop creates a kill-on-close job object for launched agents' `

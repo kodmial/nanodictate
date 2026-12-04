@@ -611,6 +611,9 @@ function Invoke-RealDictationGuardedStop {
             # disposed after the launched agent is gone, so a delayed insertion
             # or rollback cannot resume after the hook was removed.
             $script:retainedForegroundGuards.Add($guard)
+            if (-not [bool]$guard.ForegroundLocked) {
+                throw 'The foreground guard did not acquire the foreground lock; another process could take the insertion target.'
+            }
             # CheckNow() also covers a focus change that happened while the
             # hook was being installed; the guard has already sent Escape.
             if (-not $guard.CheckNow()) {
@@ -1498,7 +1501,9 @@ try {
         try {
             $guard.Dispose()
         } catch {
+            $cleanupFailed = $true
             Write-Warning "Could not dispose the foreground guard: $_"
+            Add-Limitation "The foreground guard could not release its foreground lock ($($_.Exception.Message)); focus changes may remain blocked until the next user input."
         }
     }
     $script:retainedForegroundGuards.Clear()

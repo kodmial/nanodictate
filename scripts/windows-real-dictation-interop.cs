@@ -104,6 +104,7 @@ namespace NanoDictate.RealDictation
         private volatile bool _foregroundLost;
         private volatile bool _cancelSent;
         private volatile bool _disposed;
+        private volatile bool _foregroundLocked;
         private long _lastInjectedInputMilliseconds;
         private int _probeSequence;
         private int _probeAcknowledged;
@@ -119,6 +120,17 @@ namespace NanoDictate.RealDictation
 
         public bool ForegroundLost { get { return _foregroundLost; } }
         public bool CancelSent { get { return _cancelSent; } }
+
+        /// <summary>
+        /// True while this guard has acquired the system foreground lock. The
+        /// lock prevents other processes from successfully calling
+        /// SetForegroundWindow during provider completion, so a silently
+        /// removed keyboard hook cannot redirect insertion merely because
+        /// another process tries to take the foreground. Windows clears the
+        /// lock when the user takes foreground action; the harness also
+        /// unlocks it only after every launched agent is gone.
+        /// </summary>
+        public bool ForegroundLocked { get { return _foregroundLocked; } }
 
         /// <summary>
         /// Monotonic tick count of the most recent injected keyboard event.
@@ -152,6 +164,22 @@ namespace NanoDictate.RealDictation
             {
                 throw new InvalidOperationException("The foreground guard could not be installed.", error);
             }
+            // Hold the system foreground lock for the whole insertion window.
+            // This is independent of the low-level keyboard hook: if Windows
+            // silently removes that hook, another process still cannot use
+            // SetForegroundWindow to redirect the provider result. The harness
+            // calls Dispose only after every launched agent is gone; Windows
+            // also clears the lock when the user takes foreground action.
+            try
+            {
+                Native.LockForegroundWindow();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+            _foregroundLocked = true;
         }
 
         /// <summary>Checks the target immediately and returns false after a cancel.</summary>
@@ -354,6 +382,15 @@ namespace NanoDictate.RealDictation
             {
                 _ready.Dispose();
                 _ready = null;
+            }
+            // Remove the input filter before allowing another process to take
+            // the foreground again. The harness calls Dispose only after every
+            // launched agent is gone, so no pending insertion can be
+            // redirected after this unlock.
+            if (_foregroundLocked)
+            {
+                Native.UnlockForegroundWindow();
+                _foregroundLocked = false;
             }
         }
     }
@@ -1149,6 +1186,33 @@ namespace NanoDictate.RealDictation
             return focused;
         }
 
+        /// <summary>
+        /// Prevents other processes from redirecting the foreground window
+        /// with SetForegroundWindow while the qualification guard is active.
+        /// The lock applies to the current interactive session; Windows clears
+        /// it when the user takes foreground action. The caller must be allowed
+        /// to set the foreground window, so a rejected lock is treated as a
+        /// failed guard rather than ignored.
+        /// </summary>
+        public static void LockForegroundWindow()
+        {
+            if (!LockSetForegroundWindow(LsfwLock))
+            {
+                throw new Win32Exception(
+                    Marshal.GetLastWin32Error(), "LockSetForegroundWindow(LSFW_LOCK) failed");
+            }
+        }
+
+        /// <summary>Re-enables SetForegroundWindow calls after the agent is gone.</summary>
+        public static void UnlockForegroundWindow()
+        {
+            if (!LockSetForegroundWindow(LsfwUnlock))
+            {
+                throw new Win32Exception(
+                    Marshal.GetLastWin32Error(), "LockSetForegroundWindow(LSFW_UNLOCK) failed");
+            }
+        }
+
         public static bool WaitForInputIdle(int processId, int timeoutMilliseconds)
         {
             IntPtr handle = OpenProcess(Synchronize, false, processId);
@@ -1558,6 +1622,8 @@ namespace NanoDictate.RealDictation
         internal const int WhKeyboardLl = 13;
         internal const uint LlkhfInjected = 0x00000010;
         internal const uint LlkhfLowerIlInjected = 0x00000002;
+        internal const uint LsfwLock = 1;
+        internal const uint LsfwUnlock = 2;
         private const uint InputKeyboard = 1;
         private const uint KeyboardEventKeyUp = 0x0002;
         private const uint ShareModeShared = 0;
@@ -2105,6 +2171,9 @@ namespace NanoDictate.RealDictation
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr handle);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool LockSetForegroundWindow(uint lockCode);
 
         [DllImport("user32.dll")]
         private static extern bool BringWindowToTop(IntPtr handle);

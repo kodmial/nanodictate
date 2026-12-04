@@ -199,8 +199,15 @@ can still cancel. Windows can silently remove a low-level hook whose callback
 times out, so the harness injects a harmless F24 probe immediately before
 Return and again after provider completion; both probes must be acknowledged by
 the guard hook, and a missing acknowledgement cancels the recording instead of
-crediting insertion. The guard is released only after the launched agent is
-confirmed gone. If the graceful stop leaves a process behind, the harness
+crediting insertion. In addition, the guard acquires the system foreground lock
+until every launched agent is confirmed gone, so another process cannot use
+`SetForegroundWindow` to take the insertion target even if Windows removes the
+keyboard hook. Windows clears the lock when the user takes foreground action,
+and the harness unlocks it after agent termination. A rejected lock is treated
+as a cancelled recording. This protects an unattended qualification; a local
+full run still must use a dedicated session because user input intentionally
+breaks the lock.
+If the graceful stop leaves a process behind, the harness
 terminates and closes the kill-on-close job while the guard is still active,
 then waits for every launched process to exit instead of relying on harness
 teardown ordering. If the harness itself is forcibly terminated, Windows
