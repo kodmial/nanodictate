@@ -215,11 +215,13 @@ requires the real low-level hook to acknowledge a probe. It then removes that
 real hook while the guard and lock stay active and requires the next probe to
 detect the loss, so a silently removed hook during provider completion cannot
 be mistaken for a healthy one. A separate holder process owns a real guard and a
-kill-on-close job with an assigned child that would record activity shortly
-after the holder disappears; force-terminating that holder must terminate the
-child before it can act, so no action can occur after the guard is gone. The
-check also verifies that closing a kill-on-close job terminates its assigned
-child during normal teardown. If the session has no interactive input desktop, the guard portion is
+kill-on-close job with an assigned child that records activity immediately after
+the holder disappears, with no grace period. The holder only reports readiness
+after the child is watching it and the real guard holds the foreground, so
+force-terminating that holder must terminate the child before it can act and no
+action can occur after the guard is gone. The check also verifies that closing a
+kill-on-close job terminates its assigned child during normal teardown. If the
+session has no interactive input desktop, the guard portion is
 skipped and the job-only portion still runs.
 
 If the graceful stop leaves a process behind, the harness

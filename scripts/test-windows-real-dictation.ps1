@@ -1166,10 +1166,10 @@ try {
             }
 
             # Simulate the harness being forcibly terminated while its real
-            # guard and kill-on-close job are active. The assigned child would
-            # write a marker shortly after the holder disappears, so the test
-            # only passes when the OS terminates that child first and no action
-            # can occur after the guard is lost.
+            # guard and kill-on-close job are active. The assigned child records
+            # activity immediately after the holder disappears, with no grace
+            # period, so the test only passes when the OS terminates that child
+            # first and no action can occur after the guard is lost.
             if ($null -ne $guardWindow) {
                 $terminationFocused = Set-RealDictationForegroundWindow -Handle $guardWindow.Handle
                 Assert-True 'forced termination test can focus the guarded editor' `
@@ -1179,20 +1179,19 @@ try {
                 $terminationChildScript = Join-Path $terminationRoot 'agent.ps1'
                 $terminationHolderScript = Join-Path $terminationRoot 'holder.ps1'
                 $terminationPidFile = Join-Path $terminationRoot 'assigned.pid'
+                $terminationArmedFile = Join-Path $terminationRoot 'agent.armed'
                 $terminationReadyFile = Join-Path $terminationRoot 'guard.ready'
+                $terminationErrorFile = Join-Path $terminationRoot 'holder.error'
                 $terminationMarker = Join-Path $terminationRoot 'agent-acted'
                 Set-Content -LiteralPath $terminationChildScript -Encoding utf8 -Value @'
-param([int]$ParentPid, [string]$Marker)
-$deadline = [DateTime]::UtcNow.AddSeconds(120)
-while ([DateTime]::UtcNow -lt $deadline) {
-    if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
-        # Give the OS job teardown a short window; a surviving agent would
-        # still act well before a pending transcript insertion could be sent.
-        Start-Sleep -Milliseconds 50
-        Set-Content -LiteralPath $Marker -Value 'parent-exited-before-child-was-killed'
-        exit 0
-    }
-    Start-Sleep -Milliseconds 10
+param([int]$ParentPid, [string]$Marker, [string]$ArmedFile)
+$parent = [System.Diagnostics.Process]::GetProcessById($ParentPid)
+[System.IO.File]::WriteAllText($ArmedFile, 'armed')
+if ($parent.WaitForExit(120000)) {
+    # Record activity immediately after the holder exits. The job must
+    # terminate this child before it can act; a blind delay here would hide
+    # a slow kill.
+    [System.IO.File]::WriteAllText($Marker, 'parent-exited-before-child-was-killed')
 }
 '@
                 Set-Content -LiteralPath $terminationHolderScript -Encoding utf8 -Value @'
@@ -1200,20 +1199,44 @@ param(
     [string]$ModulePath,
     [string]$ChildScript,
     [string]$PidFile,
+    [string]$ArmedFile,
     [string]$ReadyFile,
     [string]$MarkerFile,
+    [string]$ErrorFile,
     [long]$TargetHandle,
     [string]$TitlePattern
 )
 $ErrorActionPreference = 'Stop'
-Import-Module $ModulePath -Force
-$job = New-RealDictationAgentJob
-$child = Start-Process -FilePath (Get-Process -Id $PID).Path `
-    -ArgumentList @('-NoProfile', '-File', "`"$ChildScript`"", '-ParentPid', [string]$PID, '-Marker', "`"$MarkerFile`"") -PassThru
-$job.Assign([int]$child.Id)
-Set-Content -LiteralPath $PidFile -Value $child.Id
-$guard = New-RealDictationForegroundGuard -Handle $TargetHandle -TitlePattern $TitlePattern
+$job = $null
+$child = $null
+$guard = $null
 try {
+    Import-Module $ModulePath -Force
+    $job = New-RealDictationAgentJob
+    # Run the child in the holder's console so starting it cannot create a
+    # window that takes the foreground from the guarded editor.
+    $child = Start-Process -FilePath (Get-Process -Id $PID).Path `
+        -ArgumentList @('-NoProfile', '-File', "`"$ChildScript`"", '-ParentPid', [string]$PID,
+            '-Marker', "`"$MarkerFile`"", '-ArmedFile', "`"$ArmedFile`"") `
+        -NoNewWindow -PassThru
+    $job.Assign([int]$child.Id)
+    Set-Content -LiteralPath $PidFile -Value $child.Id
+    # Ready means the assigned child is actually watching the holder, not just
+    # that a process id was recorded before it could exit.
+    $armedDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (-not (Test-Path -LiteralPath $ArmedFile -PathType Leaf) -and
+        -not $child.HasExited -and [DateTime]::UtcNow -lt $armedDeadline) {
+        Start-Sleep -Milliseconds 50
+    }
+    if (-not (Test-Path -LiteralPath $ArmedFile -PathType Leaf)) {
+        throw "the assigned child did not arm (exited: $($child.HasExited))"
+    }
+    # Launching the child can change the foreground, so focus the test editor
+    # again from the process that will own the guard.
+    if (-not (Set-RealDictationForegroundWindow -Handle $TargetHandle)) {
+        throw 'the holder could not focus the guarded editor'
+    }
+    $guard = New-RealDictationForegroundGuard -Handle $TargetHandle -TitlePattern $TitlePattern
     $guard.Start()
     if (-not [bool]$guard.ForegroundLocked) {
         throw 'the holder guard did not acquire the foreground lock'
@@ -1226,17 +1249,29 @@ try {
     }
     Set-Content -LiteralPath $ReadyFile -Value 'ready'
     Start-Sleep -Seconds 120
+} catch {
+    Set-Content -LiteralPath $ErrorFile -Value ($_ | Out-String) -ErrorAction SilentlyContinue
+    throw
 } finally {
-    $job.Dispose()
-    $guard.Dispose()
+    if ($null -ne $child -and -not $child.HasExited) {
+        Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $job) {
+        $job.Dispose()
+    }
+    if ($null -ne $guard) {
+        $guard.Dispose()
+    }
 }
 '@
+                $terminationChildPid = 0
                 $terminationHolder = Start-Process -FilePath $pwshPath `
                     -ArgumentList @('-NoProfile', '-File', "`"$terminationHolderScript`"",
                         '-ModulePath', "`"$modulePath`"", '-ChildScript', "`"$terminationChildScript`"",
-                        '-PidFile', "`"$terminationPidFile`"", '-ReadyFile', "`"$terminationReadyFile`"",
+                        '-PidFile', "`"$terminationPidFile`"", '-ArmedFile', "`"$terminationArmedFile`"",
+                        '-ReadyFile', "`"$terminationReadyFile`"", '-ErrorFile', "`"$terminationErrorFile`"",
                         '-MarkerFile', "`"$terminationMarker`"", '-TargetHandle', [string]$guardWindow.Handle,
-                        '-TitlePattern', [string]([regex]::Escape($guardStem))) -PassThru
+                        '-TitlePattern', [string]([regex]::Escape($guardStem))) -NoNewWindow -PassThru
                 try {
                     $terminationDeadline = [DateTime]::UtcNow.AddSeconds(30)
                     while (-not (Test-Path -LiteralPath $terminationReadyFile -PathType Leaf) -and
@@ -1244,43 +1279,65 @@ try {
                         [DateTime]::UtcNow -lt $terminationDeadline) {
                         Start-Sleep -Milliseconds 100
                     }
-                    Assert-True 'forced termination test starts a real foreground guard and job' `
-                        (Test-Path -LiteralPath $terminationReadyFile -PathType Leaf) `
-                        'the holder did not confirm its real guard and job before the forced termination'
-                    $terminationChildPid = 0
+                    $terminationReady = Test-Path -LiteralPath $terminationReadyFile -PathType Leaf
+                    $terminationFailure = ''
+                    if (-not $terminationReady -and
+                        (Test-Path -LiteralPath $terminationErrorFile -PathType Leaf)) {
+                        $terminationFailure = [string](Get-Content -LiteralPath $terminationErrorFile -Raw)
+                        $terminationFailure = $terminationFailure.Trim()
+                        if ($terminationFailure.Length -gt 1000) {
+                            $terminationFailure = $terminationFailure.Substring(0, 1000)
+                        }
+                    }
+                    Assert-True 'forced termination test starts a real foreground guard, a live assigned agent, and a job' `
+                        $terminationReady `
+                        $(if ($terminationFailure) {
+                            "the holder did not confirm its real guard and job before the forced termination: $terminationFailure"
+                        } else {
+                            'the holder did not confirm its real guard and job before the forced termination'
+                        })
                     if (Test-Path -LiteralPath $terminationPidFile -PathType Leaf) {
                         $terminationChildPid = [int](Get-Content -LiteralPath $terminationPidFile -Raw).Trim()
                     }
+                    $terminationChildArmed = Test-Path -LiteralPath $terminationArmedFile -PathType Leaf
                     $terminationChildAlive = $terminationChildPid -gt 0 -and
+                        $terminationChildArmed -and
                         $null -ne (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)
-                    Assert-True 'forced termination test keeps an assigned agent under the guard' `
-                        $terminationChildAlive "assigned process $terminationChildPid is not running"
-                    if (-not $terminationHolder.HasExited) {
-                        Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
-                    }
-                    $null = $terminationHolder.WaitForExit(5000)
-                    $terminationChildGone = $false
-                    $terminationDeadline = [DateTime]::UtcNow.AddSeconds(10)
-                    while ([DateTime]::UtcNow -lt $terminationDeadline) {
-                        if ($terminationChildPid -le 0 -or
-                            $null -eq (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)) {
-                            $terminationChildGone = $true
-                            break
+                    Assert-True 'forced termination test keeps a live assigned agent under the guard' `
+                        $terminationChildAlive `
+                        "assigned process $terminationChildPid is not running or did not arm ($terminationChildArmed)"
+                    # Only exercise the forced termination when the readiness
+                    # assertions above succeeded. Otherwise a later pass would
+                    # not verify guard-and-job ordering at all.
+                    if ($terminationReady -and $terminationChildAlive) {
+                        if (-not $terminationHolder.HasExited) {
+                            Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
                         }
-                        Start-Sleep -Milliseconds 100
-                    }
-                    Assert-True 'forced termination of the harness kills the guarded agent' `
-                        $terminationChildGone "assigned process $terminationChildPid survived the forced holder termination"
-                    Start-Sleep -Milliseconds 500
-                    Assert-True 'the guarded agent cannot act after the guard holder is gone' `
-                        (-not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
-                        'the assigned agent wrote a marker after the guard holder was force-terminated'
-                    if (-not $terminationChildGone -and $terminationChildPid -gt 0) {
-                        Stop-Process -Id $terminationChildPid -Force -ErrorAction SilentlyContinue
+                        $null = $terminationHolder.WaitForExit(5000)
+                        $terminationChildGone = $false
+                        $terminationDeadline = [DateTime]::UtcNow.AddSeconds(10)
+                        while ([DateTime]::UtcNow -lt $terminationDeadline) {
+                            if ($null -eq (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)) {
+                                $terminationChildGone = $true
+                                break
+                            }
+                            Start-Sleep -Milliseconds 100
+                        }
+                        Assert-True 'forced termination of the harness kills the guarded agent' `
+                            $terminationChildGone "assigned process $terminationChildPid survived the forced holder termination"
+                        Start-Sleep -Milliseconds 500
+                        Assert-True 'the guarded agent cannot act after the guard holder is gone' `
+                            (-not (Test-Path -LiteralPath $terminationMarker -PathType Leaf)) `
+                            'the assigned agent wrote a marker after the guard holder was force-terminated'
                     }
                 } finally {
                     if (-not $terminationHolder.HasExited) {
                         Stop-Process -Id $terminationHolder.Id -Force -ErrorAction SilentlyContinue
+                    }
+                    $null = $terminationHolder.WaitForExit(5000)
+                    if ($terminationChildPid -gt 0 -and
+                        $null -ne (Get-Process -Id $terminationChildPid -ErrorAction SilentlyContinue)) {
+                        Stop-Process -Id $terminationChildPid -Force -ErrorAction SilentlyContinue
                     }
                     $terminationHolder.Dispose()
                 }
