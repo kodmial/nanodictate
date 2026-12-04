@@ -207,6 +207,15 @@ and the harness unlocks it after agent termination. A rejected lock is treated
 as a cancelled recording. This protects an unattended qualification; a local
 full run still must use a dedicated session because user input intentionally
 breaks the lock.
+
+The Windows contract-test step also exercises the real interop rather than only
+the stubbed guard and job used by the harness scenarios. It opens a unique test
+editor, focuses it, acquires the foreground lock with Notepad foreground, and
+requires the real low-level hook to acknowledge a probe. It also verifies that
+closing a kill-on-close job terminates its assigned child, including when the
+process holding the job is force-terminated. If the session has no interactive
+input desktop, the guard portion is skipped and the job portion still runs.
+
 If the graceful stop leaves a process behind, the harness
 terminates and closes the kill-on-close job while the guard is still active,
 then waits for every launched process to exit instead of relying on harness

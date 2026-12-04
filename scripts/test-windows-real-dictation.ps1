@@ -12,6 +12,9 @@
     * the status vocabulary is exactly FULL/PARTIAL/NOT VERIFIED;
     * the harness actually drives the product path (real Double-Alt, HUD,
       virtual capture route, real provider assertion).
+  On Windows it additionally exercises the real interop: foreground-lock
+  acquisition with Notepad foreground, a real low-level-hook probe, and
+  kill-on-close job termination including forced holder termination.
 #>
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -1007,6 +1010,153 @@ if (Test-RealDictationPlatform) {
         }
     } finally {
         Remove-Item -LiteralPath $startupTestKey -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if (Test-RealDictationPlatform) {
+    # Exercise the real guard and job interop on Windows instead of only the
+    # stubs used by the harness scenarios. These checks record whether the
+    # foreground lock is actually acquired with Notepad foreground, whether
+    # the real low-level hook answers a probe, and whether a kill-on-close job
+    # still terminates its child when the job-holding process is force-killed.
+    $realInteropRoot = Join-Path $repoRoot ('.opencode-tmp/real-interop-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $realInteropRoot | Out-Null
+    $pwshPath = (Get-Process -Id $PID).Path
+    try {
+        $jobChild = Start-Process -FilePath $pwshPath `
+            -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120') -PassThru
+        $realJob = $null
+        try {
+            $realJob = New-RealDictationAgentJob
+            $realJob.Assign([int]$jobChild.Id)
+        } finally {
+            if ($null -ne $realJob) {
+                $realJob.Dispose()
+                $realJob = $null
+            }
+        }
+        $jobChildExited = $jobChild.WaitForExit(5000)
+        Assert-True 'real kill-on-close job terminates an assigned process when its handle closes' `
+            $jobChildExited "assigned process $($jobChild.Id) survived job-handle close"
+        if (-not $jobChildExited) {
+            Stop-Process -Id $jobChild.Id -Force -ErrorAction SilentlyContinue
+            $null = $jobChild.WaitForExit(5000)
+        }
+        $jobChild.Dispose()
+
+        $holderScript = Join-Path $realInteropRoot 'job-holder.ps1'
+        $holderPidFile = Join-Path $realInteropRoot 'assigned.pid'
+        $modulePath = Join-Path $repoRoot 'scripts/windows-real-dictation.psm1'
+        Set-Content -LiteralPath $holderScript -Encoding utf8 -Value @'
+param([string]$ModulePath, [string]$PidFile)
+$ErrorActionPreference = 'Stop'
+Import-Module $ModulePath -Force
+$job = New-RealDictationAgentJob
+$child = Start-Process -FilePath (Get-Process -Id $PID).Path `
+    -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120') -PassThru
+$job.Assign([int]$child.Id)
+Set-Content -LiteralPath $PidFile -Value $child.Id
+try {
+    Start-Sleep -Seconds 120
+} finally {
+    $job.Dispose()
+}
+'@
+        $holder = Start-Process -FilePath $pwshPath `
+            -ArgumentList @('-NoProfile', '-File', "`"$holderScript`"", '-ModulePath', "`"$modulePath`"", '-PidFile', "`"$holderPidFile`"") `
+            -PassThru
+        $holderDeadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not (Test-Path -LiteralPath $holderPidFile) -and [DateTime]::UtcNow -lt $holderDeadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True 'real kill-on-close job holder records its assigned process' `
+            (Test-Path -LiteralPath $holderPidFile -PathType Leaf) 'the holder did not record an assigned process'
+        $assignedPid = 0
+        if (Test-Path -LiteralPath $holderPidFile -PathType Leaf) {
+            $assignedPid = [int](Get-Content -LiteralPath $holderPidFile -Raw).Trim()
+        }
+        $assignedAlive = $assignedPid -gt 0 -and
+            $null -ne (Get-Process -Id $assignedPid -ErrorAction SilentlyContinue)
+        Assert-True 'real kill-on-close job keeps its assigned process alive while the holder runs' `
+            $assignedAlive "assigned process $assignedPid is not running"
+        if (-not $holder.HasExited) {
+            Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+        }
+        $null = $holder.WaitForExit(5000)
+        $assignedGone = $false
+        $assignedDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ([DateTime]::UtcNow -lt $assignedDeadline) {
+            if ($assignedPid -le 0 -or
+                $null -eq (Get-Process -Id $assignedPid -ErrorAction SilentlyContinue)) {
+                $assignedGone = $true
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True 'forced termination of the job holder kills the assigned process' `
+            $assignedGone "assigned process $assignedPid survived forced holder termination"
+        if (-not $assignedGone -and $assignedPid -gt 0) {
+            Stop-Process -Id $assignedPid -Force -ErrorAction SilentlyContinue
+        }
+        $holder.Dispose()
+
+        $sessionProbe = Get-RealDictationSessionProbe
+        if (-not $sessionProbe.InputDesktopAvailable) {
+            Write-Host 'skip - real foreground guard requires an interactive input desktop'
+        } else {
+            $preexistingNotepads = @(Get-Process notepad -ErrorAction SilentlyContinue |
+                ForEach-Object { [int]$_.Id })
+            $guardStem = 'nanodictate-real-guard-' + [guid]::NewGuid().ToString('N')
+            $guardDocument = Join-Path $realInteropRoot ($guardStem + '.txt')
+            Set-Content -LiteralPath $guardDocument -Value 'real foreground guard probe'
+            $notepad = Start-Process -FilePath 'notepad.exe' `
+                -ArgumentList ('"{0}"' -f $guardDocument) -PassThru
+            $guardWindow = $null
+            $guardDeadline = [DateTime]::UtcNow.AddSeconds(30)
+            while ([DateTime]::UtcNow -lt $guardDeadline) {
+                $guardWindow = Get-RealDictationWindowByTitlePattern `
+                    -Pattern ([regex]::Escape($guardStem))
+                if ($null -ne $guardWindow) { break }
+                Start-Sleep -Milliseconds 200
+            }
+            Assert-True 'real foreground guard can open the test editor' `
+                ($null -ne $guardWindow) 'Notepad did not expose the unique test document'
+            if ($null -ne $guardWindow) {
+                $guardFocused = Set-RealDictationForegroundWindow -Handle $guardWindow.Handle
+                Assert-True 'real foreground guard test can focus Notepad' `
+                    ([bool]$guardFocused) 'SetForegroundWindow did not focus the test editor'
+                $realGuard = $null
+                try {
+                    $realGuard = New-RealDictationForegroundGuard -Handle $guardWindow.Handle `
+                        -TitlePattern ([regex]::Escape($guardStem))
+                    $realGuard.Start()
+                    Assert-True 'real foreground guard acquires the foreground lock while Notepad is foreground' `
+                        ([bool]$realGuard.ForegroundLocked) 'LockSetForegroundWindow(LSFW_LOCK) was not acquired'
+                    Assert-True 'real foreground guard observes the focused test editor' `
+                        ([bool]$realGuard.CheckNow()) 'the guard reported the test editor as not active'
+                    Assert-True 'real low-level keyboard hook acknowledges the pre-insertion probe' `
+                        ([bool]$realGuard.VerifyKeyboardHook(1000)) 'the real hook did not acknowledge the F24 probe'
+                } finally {
+                    if ($null -ne $realGuard) {
+                        $realGuard.Dispose()
+                    }
+                }
+                Assert-True 'real foreground guard releases the foreground lock when disposed' `
+                    (-not [bool]$realGuard.ForegroundLocked) 'the guard still reports a held foreground lock'
+                Assert-True 'real foreground guard detects that its keyboard hook was removed' `
+                    (-not [bool]$realGuard.VerifyKeyboardHook(100)) 'a disposed guard still acknowledged a hook probe'
+            }
+            $guardProcessIds = @()
+            if ($null -ne $guardWindow) { $guardProcessIds += [int]$guardWindow.ProcessId }
+            if ($null -ne $notepad) { $guardProcessIds += [int]$notepad.Id }
+            foreach ($processId in ($guardProcessIds | Select-Object -Unique)) {
+                if ($processId -gt 0 -and $preexistingNotepads -notcontains $processId) {
+                    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $realInteropRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
