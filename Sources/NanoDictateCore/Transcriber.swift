@@ -759,13 +759,17 @@ extension Transcriber {
   ) async throws -> STTHTTPResponse {
     let delegate = ProxyAuthenticationDelegate(
       username: endpoint.username, password: endpoint.password)
-    let session = ProxyTransportSupport.makeSession(endpoint: endpoint, delegate: delegate)
+    // Keep the caller's transfer budget (dictation: 20 s) as the session's
+    // full-transfer limit as well: an origin response that keeps streaming
+    // must not outlive it. The connect bound lives in
+    // `timeoutIntervalForRequest` of the session configuration and must not
+    // cap the whole request.
+    let resourceTimeout = ProxyTransportSupport.requestTimeout(request)
+    let session = ProxyTransportSupport.makeSession(
+      endpoint: endpoint, delegate: delegate, resourceTimeout: resourceTimeout)
     defer { session.finishTasksAndInvalidate() }
     var request = request
-    // Keep the caller's transfer budget (dictation: 20 s). The connect bound
-    // lives in `timeoutIntervalForRequest` of the session configuration and
-    // must not cap the whole request.
-    request.timeoutInterval = ProxyTransportSupport.requestTimeout(request)
+    request.timeoutInterval = resourceTimeout
     do {
       let (data, response): (Data, URLResponse)
       if let uploadFileURL {

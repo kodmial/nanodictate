@@ -136,6 +136,14 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
     self.proxyDelegate = delegate
   }
 
+  /// Internal seam for tests: reuse a session with stubbed responses while
+  /// exercising the proxied response path.
+  init(session: URLSession, proxyEndpoint: ProxyEndpoint) {
+    self.session = session
+    self.proxyEndpoint = proxyEndpoint
+    self.proxyDelegate = nil
+  }
+
   deinit {
     if proxyEndpoint != nil {
       session.finishTasksAndInvalidate()
@@ -182,14 +190,11 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
         }
         throw Self.proxyFailureError(failure)
       }
-      let result = try Self.makeResponse(data: data, response: response)
-      if let proxyError = Self.proxyHTTPError(
-        status: result.status, body: result.body, endpoint: proxyEndpoint,
-        retryAfter: result.retryAfterSeconds)
-      {
-        throw proxyError
-      }
-      return result
+      // A response from the tunneled origin (including 5xx) is a normal
+      // provider response: callers keep its status and Retry-After and apply
+      // the regular provider-error path. Only CONNECT/auth failures are
+      // attributed to the proxy above.
+      return try Self.makeResponse(data: data, response: response)
     }
     let (data, response) = try await session.data(for: request)
     return try Self.makeResponse(data: data, response: response)
@@ -217,20 +222,6 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
   static func proxyFailureResponse(_ failure: ProxyFailure) -> BatchHTTPResponse? {
     guard case .authentication(let message) = failure else { return nil }
     return BatchHTTPResponse(status: 407, headers: [:], body: Data(message.utf8))
-  }
-
-  /// Proxy-mode HTTP 5xx from the tunneled response gets its own human-readable
-  /// message naming the redacted endpoint. Status and Retry-After are kept so
-  /// the batch runner still retries it as a transient upstream failure.
-  static func proxyHTTPError(
-    status: Int, body: Data, endpoint: ProxyEndpoint, retryAfter: TimeInterval?
-  ) -> BatchHTTPError? {
-    guard (500...599).contains(status) else { return nil }
-    let snippet = String(decoding: body, as: UTF8.self)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    let base = "Proxy response HTTP \(status) at \(endpoint.displayName)"
-    let message = snippet.isEmpty ? base : "\(base): \(String(snippet.prefix(300)))"
-    return BatchHTTPError(kind: .http, status: status, message: message, retryAfter: retryAfter)
   }
 
   static func proxyFailureError(_ failure: ProxyFailure) -> Error {

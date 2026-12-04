@@ -11,6 +11,31 @@ private final class ChallengeSender: NSObject, URLAuthenticationChallengeSender 
     func reject(_ challenge: URLAuthenticationChallenge) {}
 }
 
+private final class BatchResponseURLProtocol: URLProtocol {
+    static var status = 200
+    static var headers: [String: String] = [:]
+    static var body = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+            let response = HTTPURLResponse(
+                url: url, statusCode: Self.status, httpVersion: "HTTP/1.1",
+                headerFields: Self.headers)
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class ProxyMockTransport: HTTPTransport, @unchecked Sendable {
     var status: Int
     var body: Data
@@ -189,6 +214,13 @@ final class ProxyTransportTests: XCTestCase {
             endpoint: endpoint, resourceTimeout: 300)
         XCTAssertEqual(configuration.timeoutIntervalForRequest, ProxyTransportSupport.connectTimeout)
         XCTAssertEqual(configuration.timeoutIntervalForResource, 300)
+
+        let dictation = ProxyTransportSupport.makeConfiguration(
+            endpoint: endpoint, resourceTimeout: Transcriber.networkRequestTimeout)
+        XCTAssertEqual(dictation.timeoutIntervalForRequest, ProxyTransportSupport.connectTimeout)
+        XCTAssertEqual(
+            dictation.timeoutIntervalForResource, Transcriber.networkRequestTimeout,
+            "dictation's full-transfer limit must stay at its 20 s budget")
     }
 
     @objc func testRequestTimeoutKeepsCallerBudget() {
@@ -234,29 +266,26 @@ final class ProxyTransportTests: XCTestCase {
                 .timeout("Proxy connection timed out")))
     }
 
-    @objc func testBatchProxyHTTPErrorNamesEndpointAndStaysRetryable() {
-        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
-        let error = URLSessionBatchTransport.proxyHTTPError(
-            status: 502, body: Data("bad gateway".utf8), endpoint: endpoint, retryAfter: 7)
-        XCTAssertEqual(error?.kind, .http)
-        XCTAssertEqual(error?.status, 502)
-        XCTAssertEqual(error?.retryAfter, 7)
-        XCTAssertTrue(error?.isRetryable == true, "origin 5xx must stay retryable")
-        XCTAssertTrue(error?.message.contains("proxy.invalid:8080") == true)
-        XCTAssertTrue(error?.message.contains("502") == true)
-        XCTAssertTrue(error?.message.contains("bad gateway") == true)
+    @objc func testBatchTunneledOrigin5xxStaysNormalResponse() {
+        BatchResponseURLProtocol.status = 503
+        BatchResponseURLProtocol.headers = ["Retry-After": "7"]
+        BatchResponseURLProtocol.body = Data("bad gateway".utf8)
 
-        let emptyBody = URLSessionBatchTransport.proxyHTTPError(
-            status: 503, body: Data(), endpoint: endpoint, retryAfter: nil)
-        XCTAssertEqual(emptyBody?.message, "Proxy response HTTP 503 at proxy.invalid:8080")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BatchResponseURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let transport = URLSessionBatchTransport(
+            session: session,
+            proxyEndpoint: ProxyEndpoint(host: "proxy.invalid", port: 8080))
 
-        XCTAssertNil(
-            URLSessionBatchTransport.proxyHTTPError(
-                status: 200, body: Data(), endpoint: endpoint, retryAfter: nil))
-        XCTAssertNil(
-            URLSessionBatchTransport.proxyHTTPError(
-                status: 429, body: Data(), endpoint: endpoint, retryAfter: nil),
-            "429 keeps the normal HTTP path (not a 5xx proxy message)")
+        runAsync("testBatchOrigin5xx") {
+            let request = URLRequest(url: URL(string: "https://api.example/v1")!)
+            let response = try await transport.send(request: request)
+            XCTAssertEqual(response.status, 503, "origin 5xx must reach the provider path")
+            XCTAssertEqual(response.retryAfterSeconds, 7)
+            XCTAssertEqual(response.body, Data("bad gateway".utf8))
+        }
+        session.finishTasksAndInvalidate()
     }
 
     @objc func testBatchProxyFailuresKeepDistinctErrorCodes() {
