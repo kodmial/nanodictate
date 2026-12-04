@@ -710,7 +710,8 @@ public final class Transcriber {
       let response = STTHTTPResponse(
         status: proxied.status, body: proxied.body, headers: proxied.headers)
       if let proxyEndpoint,
-        let proxyError = Self.proxyResponseError(status: response.status, endpoint: proxyEndpoint)
+        let proxyError = Self.proxyResponseError(
+          status: response.status, endpoint: proxyEndpoint, proxyChallengeObserved: false)
       {
         throw proxyError
       }
@@ -762,14 +763,15 @@ extension Transcriber {
     // Keep the caller's transfer budget (dictation: 20 s) as the session's
     // full-transfer limit as well: an origin response that keeps streaming
     // must not outlive it. The connect bound lives in
-    // `timeoutIntervalForRequest` of the session configuration and must not
-    // cap the whole request.
+    // `timeoutIntervalForRequest` of the session configuration; the
+    // per-request interval is capped by it too, so a stalled CONNECT cannot
+    // outlive 15 s (a request-level interval would otherwise override the
+    // session bound).
     let resourceTimeout = ProxyTransportSupport.requestTimeout(request)
     let session = ProxyTransportSupport.makeSession(
       endpoint: endpoint, delegate: delegate, resourceTimeout: resourceTimeout)
     defer { session.finishTasksAndInvalidate() }
-    var request = request
-    request.timeoutInterval = resourceTimeout
+    let request = ProxyTransportSupport.connectBoundedRequest(request)
     do {
       let (data, response): (Data, URLResponse)
       if let uploadFileURL {
@@ -778,7 +780,10 @@ extension Transcriber {
         (data, response) = try await session.data(for: request)
       }
       let result = try Self.makeResponse(data: data, response: response)
-      if let proxyError = Self.proxyResponseError(status: result.status, endpoint: endpoint) {
+      if let proxyError = Self.proxyResponseError(
+        status: result.status, endpoint: endpoint,
+        proxyChallengeObserved: delegate.didReceiveProxyChallenge)
+      {
         throw proxyError
       }
       return result
@@ -826,13 +831,19 @@ extension Transcriber {
       ? error.localizedDescription : sttTimeoutMessage
   }
 
-  /// Distinct fail-closed error for a proxy response: HTTP 407 is an
-  /// authentication failure naming the redacted proxy endpoint. Other
-  /// statuses, including origin 5xx, keep normal handling: a server error is
-  /// a provider failure with its own retry/backoff semantics, not a proxy
-  /// tunnel failure.
-  static func proxyResponseError(status: Int, endpoint: ProxyEndpoint) -> TranscribeError? {
-    guard status == 407 else { return nil }
+  /// Distinct fail-closed error for a proxy response. HTTP 407 is relabeled as
+  /// a proxy-authentication failure ONLY when the proxy actually issued an
+  /// authentication challenge for this request (`proxyChallengeObserved`);
+  /// otherwise a 407 came from the origin and stays a normal provider
+  /// response. Other statuses, including origin 5xx, keep normal handling: a
+  /// server error is a provider failure with its own retry/backoff semantics,
+  /// not a proxy tunnel failure. A proxy 5xx answering CONNECT never reaches
+  /// this point: CFNetwork reports it as a connection/tunnel error before any
+  /// HTTP response exists (see `ProxyTransportSupport.failure`).
+  static func proxyResponseError(
+    status: Int, endpoint: ProxyEndpoint, proxyChallengeObserved: Bool
+  ) -> TranscribeError? {
+    guard status == 407, proxyChallengeObserved else { return nil }
     return .http(407, ProxyTransportSupport.authenticationMessage(endpoint: endpoint))
   }
 

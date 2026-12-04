@@ -923,18 +923,22 @@ public struct AppConfig: Equatable {  // swiftlint:disable:this type_body_length
 
     // Post-parse validation: a TOML line parser may see http_proxy before
     // transport, so the https:// rejection cannot live at the http_proxy
-    // parse site alone. Runs for every provider section and the root config
-    // before active-provider resolution overwrites the effective fields.
-    try validateProxyTransports(in: config)
+    // parse site alone. Runs on the EFFECTIVE config — after active-provider
+    // resolution — so an empty provider field inherits exactly the value the
+    // runtime builders use (post-`apply` root), never the raw root.
     if resolveProvider {
       try resolveActiveProvider(in: &config, legacySTTKeysSeen: legacySTTKeysSeen)
     }
+    try validateProxyTransports(in: config)
     return config
   }
 
   /// Validate every `transport = "proxy"` configuration after the whole file
   /// has been parsed. Effective values inherit the root config when a provider
-  /// section leaves them empty, matching `apply(_:to:)`.
+  /// section leaves them empty, matching `apply(_:to:)` and the runtime
+  /// builders (`RetryProvider.effectiveProvider`, the agent transcriber and
+  /// the batch CLI). Must run after `resolveActiveProvider` so validation and
+  /// runtime resolve empty fields from the same post-`apply` root.
   private static func validateProxyTransports(in config: AppConfig) throws {
     try validateProxyTransport(
       transport: config.transport,

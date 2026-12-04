@@ -163,11 +163,12 @@ public final class URLSessionBatchTransport: BatchHTTPTransport {
   }
 
   public func send(request: URLRequest) async throws -> BatchHTTPResponse {
-    var request = request
     if let proxyEndpoint {
-      // Keep the caller's transfer budget (batch `timeout_seconds`): the
-      // connect bound must not cap the full request.
-      request.timeoutInterval = ProxyTransportSupport.requestTimeout(request)
+      // Keep the caller's transfer budget (batch `timeout_seconds`) as the
+      // session's resource timeout; the per-request interval is capped by the
+      // CONNECT bound so a silent tunnel cannot stall a chunk for the whole
+      // budget before retrying.
+      let request = ProxyTransportSupport.connectBoundedRequest(request)
       // Per-request delegate: its challenge state covers only this chunk, so
       // a challenge observed by another concurrent chunk never misclassifies
       // this failure as authentication.

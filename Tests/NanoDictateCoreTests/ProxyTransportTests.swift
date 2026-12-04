@@ -90,6 +90,26 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertEqual(trailing.port, 8080)
     }
 
+    @objc func testProxyEndpointAcceptsTrailingDotFQDN() throws {
+        let endpoint = try ProxyEndpoint.parse("proxy.example.com.:8080")
+        XCTAssertEqual(endpoint.host, "proxy.example.com", "trailing dot is canonicalized away")
+        XCTAssertEqual(endpoint.port, 8080)
+        XCTAssertTrue(ProxyEndpoint.isValidHost("proxy.example.com.", isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost(".", isBracketed: false))
+        XCTAssertFalse(ProxyEndpoint.isValidHost("proxy.example.com..", isBracketed: false))
+    }
+
+    @objc func testProxyEndpointRejectsSignedPort() {
+        for value in [
+            "proxy.example.com:+8080", "proxy.example.com:-1", "proxy.example.com: 8080",
+        ] {
+            XCTAssertThrowsError(try ProxyEndpoint.parse(value), "must reject \(value)") {
+                error in
+                XCTAssertEqual(error as? ProxyEndpointParseError, .invalid, "value=\(value)")
+            }
+        }
+    }
+
     @objc func testProxyEndpointAcceptsIPv6() throws {
         let endpoint = try ProxyEndpoint.parse("http://[2001:db8::1]:8080")
         XCTAssertEqual(endpoint.host, "2001:db8::1")
@@ -257,6 +277,28 @@ final class ProxyTransportTests: XCTestCase {
             ProxyTransportSupport.requestTimeout(request), ProxyTransportSupport.connectTimeout)
     }
 
+    @objc func testConnectBoundedRequestCapsStalledConnect() {
+        var request = URLRequest(url: URL(string: "https://api.example/v1")!)
+        request.timeoutInterval = 120
+        let bounded = ProxyTransportSupport.connectBoundedRequest(request)
+        XCTAssertEqual(
+            bounded.timeoutInterval, ProxyTransportSupport.connectTimeout,
+            "a per-request 120 s interval must not override the 15 s CONNECT bound")
+        XCTAssertEqual(
+            ProxyTransportSupport.requestTimeout(request), 120,
+            "the full-transfer budget stays the caller's")
+
+        request.timeoutInterval = 5
+        XCTAssertEqual(
+            ProxyTransportSupport.connectBoundedRequest(request).timeoutInterval, 5,
+            "a smaller caller budget must not be raised")
+
+        request.timeoutInterval = 0
+        XCTAssertEqual(
+            ProxyTransportSupport.connectBoundedRequest(request).timeoutInterval,
+            ProxyTransportSupport.connectTimeout)
+    }
+
     @objc func testDictationProxySessionResourceTimeoutEqualsBudget() {
         let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
         var request = URLRequest(url: URL(string: "https://api.example/v1")!)
@@ -274,6 +316,10 @@ final class ProxyTransportTests: XCTestCase {
             session.configuration.timeoutIntervalForRequest,
             ProxyTransportSupport.connectTimeout,
             "the resource budget must not replace the CONNECT bound")
+        XCTAssertEqual(
+            ProxyTransportSupport.connectBoundedRequest(request).timeoutInterval,
+            ProxyTransportSupport.connectTimeout,
+            "the request interval must stay bounded by the CONNECT timeout")
     }
 
     @objc func testProxiedTimeoutKeepsEndpointDescription() {
@@ -702,8 +748,11 @@ final class ProxyTransportTests: XCTestCase {
 
     @objc func testProxyResponseErrorsAreDistinct() {
         let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
-        guard let auth = Transcriber.proxyResponseError(status: 407, endpoint: endpoint) else {
-            XCTFail("407 must map to an error")
+        guard
+            let auth = Transcriber.proxyResponseError(
+                status: 407, endpoint: endpoint, proxyChallengeObserved: true)
+        else {
+            XCTFail("A challenged 407 must map to an error")
             return
         }
         guard case .http(let code, let message) = auth else {
@@ -714,12 +763,53 @@ final class ProxyTransportTests: XCTestCase {
         XCTAssertTrue(message.contains("authentication"))
 
         XCTAssertNil(
-            Transcriber.proxyResponseError(status: 502, endpoint: endpoint),
+            Transcriber.proxyResponseError(
+                status: 407, endpoint: endpoint, proxyChallengeObserved: false),
+            "an origin 407 without a proxy challenge must not be relabeled")
+        XCTAssertNil(
+            Transcriber.proxyResponseError(
+                status: 502, endpoint: endpoint, proxyChallengeObserved: false),
             "origin 5xx is a provider error, not a proxy tunnel failure")
-        XCTAssertNil(Transcriber.proxyResponseError(status: 500, endpoint: endpoint))
-        XCTAssertNil(Transcriber.proxyResponseError(status: 200, endpoint: endpoint))
-        XCTAssertNil(Transcriber.proxyResponseError(status: 400, endpoint: endpoint))
-        XCTAssertNil(Transcriber.proxyResponseError(status: 429, endpoint: endpoint))
+        XCTAssertNil(
+            Transcriber.proxyResponseError(
+                status: 502, endpoint: endpoint, proxyChallengeObserved: true))
+        XCTAssertNil(
+            Transcriber.proxyResponseError(
+                status: 500, endpoint: endpoint, proxyChallengeObserved: false))
+        XCTAssertNil(
+            Transcriber.proxyResponseError(
+                status: 200, endpoint: endpoint, proxyChallengeObserved: true))
+        XCTAssertNil(
+            Transcriber.proxyResponseError(
+                status: 400, endpoint: endpoint, proxyChallengeObserved: false))
+        XCTAssertNil(
+            Transcriber.proxyResponseError(
+                status: 429, endpoint: endpoint, proxyChallengeObserved: false))
+    }
+
+    @objc func testPreTunnelProxyFailureIsClassifiedAsTunnelFailure() {
+        let endpoint = ProxyEndpoint(host: "proxy.invalid", port: 8080)
+        // CFNetwork reports a proxy answering CONNECT with a non-2xx status as
+        // a tunnel/connection error before any HTTP response exists.
+        let error = NSError(domain: "kCFErrorDomainCFNetwork", code: 311)
+        guard
+            let failure = ProxyTransportSupport.failure(
+                error: error, endpoint: endpoint, proxyAuthenticationChallenged: false)
+        else {
+            XCTFail("A pre-tunnel proxy failure must be classified")
+            return
+        }
+        guard case .tunnel(let message) = failure else {
+            XCTFail("Expected .tunnel, got \(failure)")
+            return
+        }
+        XCTAssertTrue(message.contains("tunnel"))
+        XCTAssertTrue(message.contains("proxy.invalid:8080"))
+
+        let mapped = Transcriber.proxyRequestError(
+            error, endpoint: endpoint, proxyAuthenticationChallenged: false)
+        XCTAssertEqual((mapped as? URLError)?.code, .cannotConnectToHost)
+        XCTAssertTrue(mapped.localizedDescription.contains("tunnel"))
     }
 
     // MARK: - Transcriber behaviour
@@ -788,11 +878,14 @@ final class ProxyTransportTests: XCTestCase {
         }
     }
 
-    @objc func testProxy407SurfacesAuthenticationError() {
-        let transport = ProxyMockTransport(status: 407, body: Data("proxy auth required".utf8))
+    @objc func testOrigin407IsNotRelabeledAsProxyAuthFailure() {
+        // An injected transport cannot observe a proxy challenge, so a 407
+        // from it is an origin response: it must keep the provider body and
+        // must not be relabeled as proxy authentication.
+        let transport = ProxyMockTransport(status: 407, body: Data("origin auth required".utf8))
         let transcriber = makeProxyTranscriber(transport: transport)
 
-        runAsync("testProxy407") {
+        runAsync("testOrigin407") {
             do {
                 _ = try await transcriber.transcribe(wav: self.wavData)
                 XCTFail("Expected HTTP 407")
@@ -802,9 +895,92 @@ final class ProxyTransportTests: XCTestCase {
                     return
                 }
                 XCTAssertEqual(code, 407)
-                XCTAssertTrue(message.contains("Proxy authentication failed"))
+                XCTAssertEqual(message, "origin auth required")
+                XCTAssertFalse(message.contains("Proxy authentication failed"))
             }
         }
         XCTAssertEqual(transport.requestCount, 1, "407 is not retryable")
+    }
+
+    // MARK: - Effective proxy selection (CLI batch / inheritance)
+
+    @objc func testProxySelectionInheritsRootProxyForEmptyProvider() throws {
+        let config = try AppConfig.parse(
+            """
+            transport = "proxy"
+            http_proxy = "proxy.invalid:8080"
+            proxy_user = "root-user"
+            proxy_password = "root-pass"
+
+            [providers.secondary]
+            base_url = "https://api.example/v1"
+            model = "m"
+            api_key = "k"
+            """)
+        let provider = config.providers[0]
+        XCTAssertTrue(ProxySelection.isProxy(for: provider, config: config))
+        XCTAssertEqual(
+            ProxySelection.transportKind(for: provider, config: config), "proxy",
+            "an empty section transport must inherit the effective root")
+        let endpoint = try ProxySelection.endpoint(for: provider, config: config)
+        XCTAssertEqual(endpoint?.host, "proxy.invalid")
+        XCTAssertEqual(endpoint?.port, 8080)
+        XCTAssertEqual(endpoint?.username, "root-user")
+        XCTAssertEqual(endpoint?.password, "root-pass")
+    }
+
+    @objc func testProxySelectionKeepsExplicitProviderOverride() throws {
+        let config = try AppConfig.parse(
+            """
+            transport = "proxy"
+            http_proxy = "root.invalid:8080"
+
+            [providers.direct]
+            base_url = "https://api.example/v1"
+            model = "m"
+            api_key = "k"
+            transport = "direct"
+            """)
+        let provider = config.providers[0]
+        XCTAssertFalse(ProxySelection.isProxy(for: provider, config: config))
+        let endpoint = try ProxySelection.endpoint(for: provider, config: config)
+        XCTAssertNil(endpoint)
+    }
+
+    @objc func testProxySelectionFailsClosedWithoutProxySettings() {
+        var config = AppConfig.defaults
+        config.transport = "proxy"
+        config.httpProxy = ""
+        let provider = AppConfig.Provider(
+            id: "p", name: "P", baseURL: "https://api.example/v1", model: "m",
+            apiKey: "k", apiKeyFile: nil, proxyKey: "")
+        XCTAssertThrowsError(try ProxySelection.endpoint(for: provider, config: config)) {
+            error in
+            XCTAssertEqual(error as? ProxyEndpointParseError, .empty)
+        }
+    }
+
+    @objc func testProxySelectionDrivesBatchTransportSelection() throws {
+        let config = try AppConfig.parse(
+            """
+            transport = "proxy"
+            http_proxy = "proxy.invalid:8080"
+
+            [providers.secondary]
+            base_url = "https://api.example/v1"
+            model = "m"
+            api_key = "k"
+            """)
+        let provider = config.providers[0]
+        let endpoint = try ProxySelection.endpoint(for: provider, config: config)
+        guard let endpoint else {
+            XCTFail("effective proxy endpoint must be selected")
+            return
+        }
+        let proxyTransport = URLSessionBatchTransport(proxy: endpoint)
+        XCTAssertEqual(
+            proxyTransport.connectionProxyDictionary?["HTTPSProxy"] as? String,
+            "proxy.invalid")
+        XCTAssertNil(URLSessionBatchTransport().connectionProxyDictionary)
     }
 }

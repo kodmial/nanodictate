@@ -1734,4 +1734,97 @@ final class ConfigTests: XCTestCase {
         let write = AppConfig.AppConfigError.cannotWriteConfig("/cfg.toml", nil).description
         XCTAssertTrue(write.contains("/cfg.toml"))
     }
+
+    // MARK: - Proxy validation uses the effective (post-apply) config
+
+    @objc func testProxyValidationUsesPostApplyInheritance() throws {
+        // The raw root has no proxy settings; the active provider supplies
+        // them. A second provider with an empty http_proxy must inherit the
+        // post-`apply` root (runtime behaviour), not the raw root — otherwise
+        // validation and runtime disagree.
+        let content = """
+        active_provider = "primary"
+        transport = ""
+        http_proxy = ""
+
+        [providers.primary]
+        base_url = "https://a.example/v1"
+        model = "m"
+        api_key = "k"
+        transport = "proxy"
+        http_proxy = "proxy.invalid:8080"
+
+        [providers.secondary]
+        base_url = "https://b.example/v1"
+        model = "m"
+        api_key = "k"
+        transport = "proxy"
+        http_proxy = ""
+        """
+        let config = try AppConfig.parse(content)
+        XCTAssertEqual(config.transport, "proxy")
+        XCTAssertEqual(config.httpProxy, "proxy.invalid:8080")
+        guard let secondary = config.providers.first(where: { $0.id == "secondary" }) else {
+            XCTFail("secondary provider missing")
+            return
+        }
+        let resolved = RetryProvider.effectiveProvider(secondary, config: config)
+        XCTAssertEqual(resolved.transport, "proxy")
+        XCTAssertEqual(resolved.httpProxy, "proxy.invalid:8080")
+        XCTAssertNotNil(try? ProxyEndpoint.parse(resolved.httpProxy))
+    }
+
+    @objc func testEmptyTransportProviderNeverGoesDirectWhenRootProxy() throws {
+        let content = """
+        active_provider = "primary"
+        transport = "proxy"
+        http_proxy = "proxy.invalid:8080"
+
+        [providers.primary]
+        base_url = "https://a.example/v1"
+        model = "m"
+        api_key = "k"
+
+        [providers.secondary]
+        base_url = "https://b.example/v1"
+        model = "m"
+        api_key = "k"
+        """
+        let config = try AppConfig.parse(content)
+        XCTAssertEqual(config.transport, "proxy")
+        guard let secondary = config.providers.first(where: { $0.id == "secondary" }) else {
+            XCTFail("secondary provider missing")
+            return
+        }
+        let resolved = RetryProvider.effectiveProvider(secondary, config: config)
+        XCTAssertEqual(
+            resolved.transport, "proxy",
+            "an empty provider transport must not silently fall back to direct")
+        XCTAssertEqual(resolved.httpProxy, "proxy.invalid:8080")
+        let endpoint = try ProxySelection.endpoint(for: secondary, config: config)
+        XCTAssertEqual(endpoint?.host, "proxy.invalid")
+        XCTAssertEqual(endpoint?.port, 8080)
+    }
+
+    @objc func testProxyValidationStillRejectsEffectiveProxyWithoutProxy() {
+        let content = """
+        active_provider = "primary"
+        transport = ""
+        http_proxy = ""
+
+        [providers.primary]
+        base_url = "https://a.example/v1"
+        model = "m"
+        api_key = "k"
+        transport = "proxy"
+        """
+        XCTAssertThrowsError(try AppConfig.parse(content)) { error in
+            guard let configError = error as? AppConfig.AppConfigError,
+                case .proxyTransportRequiresProxy = configError
+            else {
+                XCTFail("Expected .proxyTransportRequiresProxy, got \(error)")
+                return
+            }
+        }
+    }
 }

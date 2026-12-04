@@ -103,14 +103,24 @@ public struct ProxyEndpoint: Equatable {
         throw ProxyEndpointParseError.invalid
       }
     }
+    // A fully-qualified DNS name may carry a single trailing dot
+    // (`proxy.example.com.`). It is valid per DNS rules, so accept it and
+    // store the canonical form without the dot.
+    var canonicalHost = host
+    if !isBracketedHost, canonicalHost.hasSuffix(".") {
+      canonicalHost.removeLast()
+    }
+    // Ports are unsigned decimal digits only: `Int("+8080")` would otherwise
+    // accept a signed value that no proxy URL ever contains.
     guard
-      !host.isEmpty, Self.isValidHost(host, isBracketed: isBracketedHost),
+      !canonicalHost.isEmpty, Self.isValidHost(canonicalHost, isBracketed: isBracketedHost),
+      !portText.isEmpty, portText.allSatisfy(\.isNumber),
       let port = Int(portText), (1...65535).contains(port)
     else {
       throw ProxyEndpointParseError.invalid
     }
     return ProxyEndpoint(
-      host: host,
+      host: canonicalHost,
       port: port,
       username: username.isEmpty ? embeddedUser : username,
       password: password.isEmpty ? embeddedPassword : password
@@ -126,6 +136,11 @@ public struct ProxyEndpoint: Equatable {
   static func isValidHost(_ host: String, isBracketed: Bool) -> Bool {
     if isBracketed {
       return isValidIPv6Literal(host)
+    }
+    // Trailing dot = fully-qualified DNS name; valid, validated without it.
+    var host = host
+    if host.hasSuffix(".") {
+      host.removeLast()
     }
     guard !host.isEmpty, host.count <= 253 else { return false }
     // Dotted-quad: validate the octet range instead of accepting arbitrary
@@ -300,11 +315,23 @@ public enum ProxyTransportSupport {
   }
 
   /// Request timeout to submit to a proxied session: the caller's own budget
-  /// when set, otherwise the connection bound. Never capped to
-  /// `connectTimeout` — the transfer budget stays the caller's (dictation
-  /// 20 s, batch `timeout_seconds`).
+  /// when set, otherwise the connection bound. Used as the session's
+  /// `timeoutIntervalForResource` (full transfer budget: dictation 20 s,
+  /// batch `timeout_seconds`) — never as the per-request idle bound.
   public static func requestTimeout(_ request: URLRequest) -> TimeInterval {
     request.timeoutInterval > 0 ? request.timeoutInterval : connectTimeout
+  }
+
+  /// Request as submitted to a proxied session: the per-request
+  /// `timeoutInterval` is capped by `connectTimeout` so a stalled CONNECT (or
+  /// a silent tunnel) cannot outlive the connection bound. The full-transfer
+  /// budget stays in the session's `timeoutIntervalForResource` (see
+  /// `requestTimeout(_:)`), so a slow but connected dictation/batch request is
+  /// not cut off early.
+  public static func connectBoundedRequest(_ request: URLRequest) -> URLRequest {
+    var request = request
+    request.timeoutInterval = min(requestTimeout(request), connectTimeout)
+    return request
   }
 
   /// URLSession with the proxy configuration and a delegate that answers
@@ -423,6 +450,39 @@ public enum ProxyTransportSupport {
     default:
       return nil
     }
+  }
+}
+
+// MARK: - ProxySelection
+
+/// Effective proxy selection for a provider section: empty provider fields
+/// inherit the root config, exactly like `AppConfig.apply` and the runtime
+/// builders. Shared by the batch CLI selection and the tests so the selected
+/// transport cannot drift from the inherited one.
+public enum ProxySelection {
+  /// Effective transport kind after provider→root inheritance.
+  public static func transportKind(
+    for provider: AppConfig.Provider, config: AppConfig
+  ) -> String {
+    provider.transport.isEmpty ? config.transport : provider.transport
+  }
+
+  /// True when the effective transport routes through the forward proxy.
+  public static func isProxy(for provider: AppConfig.Provider, config: AppConfig) -> Bool {
+    transportKind(for: provider, config: config).caseInsensitiveCompare("proxy") == .orderedSame
+  }
+
+  /// Effective CONNECT endpoint for a provider: nil when the effective
+  /// transport is not `proxy`; throws when it is `proxy` but the effective
+  /// `http_proxy`/credentials are missing or invalid (fail-closed).
+  public static func endpoint(
+    for provider: AppConfig.Provider, config: AppConfig
+  ) throws -> ProxyEndpoint? {
+    guard isProxy(for: provider, config: config) else { return nil }
+    return try ProxyEndpoint.parse(
+      provider.httpProxy.isEmpty ? config.httpProxy : provider.httpProxy,
+      username: provider.proxyUser.isEmpty ? config.proxyUser : provider.proxyUser,
+      password: provider.proxyPassword.isEmpty ? config.proxyPassword : provider.proxyPassword)
   }
 }
 
