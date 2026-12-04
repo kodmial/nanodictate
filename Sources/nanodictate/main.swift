@@ -997,7 +997,28 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
   // order): an explicit --provider with its own key gets its key, without
   // a key — empty (the request fails normally), the env key does not leak
   // to foreign sections.
-  let transport = URLSessionBatchTransport()
+  let transport: BatchHTTPTransport
+  let usesProxyTransport: Bool
+  do {
+    if let endpoint = try ProxySelection.endpoint(for: provider, config: config) {
+      // The batch `timeout_seconds` bounds both the request idle timer and
+      // the full transfer inside the proxy session.
+      let resourceTimeout =
+        config.timeoutSeconds > 0
+        ? config.timeoutSeconds : ProxyTransportSupport.defaultResourceTimeout
+      transport = URLSessionBatchTransport(proxy: endpoint, resourceTimeout: resourceTimeout)
+      usesProxyTransport = true
+    } else {
+      transport = URLSessionBatchTransport()
+      usesProxyTransport = false
+    }
+  } catch {
+    eprint(String(format: L10n.tr("cli.flag.configload"), "\(error)"))
+    if let tempWav = tempWavURL {
+      try? fileManager.removeItem(at: tempWav)
+    }
+    return 1
+  }
   let activeAdapterID: String? =
     config.activeProvider.isEmpty
     ? config.providers.first?.id
@@ -1076,7 +1097,8 @@ func cmdTranscribeBatch(_ file: String, options: BatchTranscribeOptions) -> Int3
         // swiftlint:disable:next trailing_closure
         onProgress: { completedChunks, totalChunks, _, _, elapsed, _ in
           progressBar.update(completed: completedChunks, total: totalChunks, elapsed: elapsed)
-        }
+        },
+        usesProxyTransport: usesProxyTransport
       )
       progressBar.finish()  // newline before the summary/errors (no defer: exit never returns)
 
@@ -1208,6 +1230,7 @@ func cmdTranscribeLegacy(_ file: String, json: Bool) -> Int32 {
     language: config.language,
     timeout: config.timeoutSeconds,
     logLevel: config.logLevel,
+    transportKind: config.transport,
     cookieRelayProvider: config.transport == "cookie-relay"
       ? CookieRelayProvider.makeForCookieRelay(baseURL: config.baseURL)
       : nil,
@@ -1712,6 +1735,7 @@ func cmdBenchmarkLive(
     language: config.language,
     timeout: config.timeoutSeconds,
     logLevel: config.logLevel,
+    transportKind: config.transport,
     cookieRelayProvider: config.transport == "cookie-relay"
       ? CookieRelayProvider.makeForCookieRelay(baseURL: config.baseURL)
       : nil,

@@ -15,7 +15,7 @@ import Foundation
 
 public typealias TranscribeFunction = (Data, AppConfig.Provider) async throws -> TranscriptionResult
 
-public final class RetryProvider {
+public final class RetryProvider {  // swiftlint:disable:this type_body_length
   // MARK: Состояние последней записи
 
   private let lock = NSLock()
@@ -44,8 +44,17 @@ public final class RetryProvider {
     }
   }
 
+  /// `transcribeFunction` is optional only for tests: production always
+  /// injects the closure built with the full config context (see
+  /// `NanoDictateAgent`), so this type carries no config of its own. The
+  /// fallback transcriber uses the provider section as-is (no root
+  /// inheritance) — callers that need inheritance pass their own closure.
   public init(transcribeFunction: TranscribeFunction? = nil) {
-    self.transcribeFunction = transcribeFunction ?? RetryProvider.defaultTranscribe
+    self.transcribeFunction =
+      transcribeFunction
+      ?? { wav, provider in
+        try await RetryProvider.defaultTranscribe(wav, provider)
+      }
   }
 
   /// Default impl: Transcriber from provider fields.
@@ -68,6 +77,7 @@ public final class RetryProvider {
       // else request fails normally.
       apiKey: resolveAPIKey(for: provider, activeProviderID: nil),
       proxyKey: provider.proxyKey,
+      transportKind: provider.transport,
       cookieRelayProvider: relay,
       httpProxy: provider.httpProxy,
       proxyUser: provider.proxyUser,

@@ -214,6 +214,53 @@ proxy_key
 proxy_key_header
 ```
 
+`transport = "proxy"` routes STT through a real HTTPS-over-CONNECT forward
+proxy (for example a local xray HTTP listener). `http_proxy` accepts
+`host:port` or `http://host:port`; an `https://` value is a configuration
+error. Optional `proxy_user`/`proxy_password` are used for Basic proxy
+authentication. The transport is fail-closed: an empty or invalid
+`http_proxy`, an unreachable proxy, proxy authentication failure (HTTP 407), a
+connect timeout, or a TLS handshake failure is reported as an error and never
+falls back to a direct request. The request URL is not rewritten (unlike the
+URL-as-path `transport = "http"`).
+
+Proxy and origin failures are classified by where they happen:
+
+- **Before the CONNECT tunnel exists**, every failure is a proxy failure and is
+  reported with the redacted proxy endpoint: connection refused, timeout, TLS
+  handshake error, or a CONNECT response that does not establish a tunnel.
+  HTTPS always goes through CONNECT, so an error status returned by the proxy
+  while answering CONNECT reaches the client through CFNetwork as a connection
+  or tunnel error, not as an HTTP response; it is therefore classified as a
+  tunnel failure.
+- **After the tunnel is established**, HTTP responses come from the origin
+  provider. An upstream 5xx keeps normal provider handling (same retry policy
+  as a direct request) and is not relabeled as a proxy tunnel failure. An
+  origin 407 (the upstream server demanding its own credentials) is reported as
+  an origin HTTP error, not as proxy authentication. Only a 407 observed during
+  a proxy authentication challenge is reported as a proxy-auth failure.
+
+The pre-tunnel/post-tunnel split is the documented contract for issue #257: an
+origin-visible 5xx is necessarily a post-tunnel origin response, and a
+pre-tunnel proxy 5xx cannot be distinguished from other CONNECT failures at the
+CFNetwork layer, so tunnel classification is accepted rather than treated as a
+defect. This applies to both single-utterance dictation and batch transcription
+(`nanodictate transcribe <file>` with batch flags such as `--provider`).
+Realtime/WebSocket transcription is an explicit exception: it uses
+`URLSessionWebSocketTransport` with the default `URLSession` and does not apply
+`transport`/`http_proxy`.
+
+```toml
+[providers.groq-via-proxy]
+base_url = "https://api.groq.com/openai/v1/audio/transcriptions"
+model = "whisper-large-v3"
+api_key = ""
+transport = "proxy"
+http_proxy = "proxy.example.com:8080"
+# proxy_user = ""
+# proxy_password = ""
+```
+
 Optional routing can select different providers for chunk segments and the final pass:
 
 ```toml

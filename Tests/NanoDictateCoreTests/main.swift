@@ -61,6 +61,7 @@ let suites: [XCTestCase.Type] = [
     TranscriberRequestTests.self,
     TranscriberTransportTests.self,
     TranscriberHTTPProxyJoinTests.self,
+    ProxyTransportTests.self,
     TranscriberRealtimeTests.self,
     STTAdapterTests.self,
     STTRequestEfficiencyTests.self,
